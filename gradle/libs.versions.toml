@@ -52,6 +52,11 @@ bouncycastle = "1.78.1"
 jsoup = "1.18.3"
 documentfile = "1.0.1"
 kotlinxSerializationJson = "1.7.3"
+mupdfFitz = "1.25.0"
+sevenzipjbinding = "16.02-2.03.1"
+djvulibre = "0.1.4"
+flexmark = "0.64.8"
+paletteKtx = "1.0.0"
 
 
 [libraries]
@@ -120,6 +125,11 @@ bouncycastle-prov = { group = "org.bouncycastle", name = "bcprov-jdk18on", versi
 jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
 androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "documentfile" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+mupdf-fitz = { group = "com.artifex.mupdf", name = "fitz", version.ref = "mupdfFitz" }
+sevenzipjbinding-android = { group = "com.sorrowblue.sevenzipjbinding", name = "7-Zip-JBinding-4Android", version.ref = "sevenzipjbinding" }
+djvulibre-aar = { group = "com.github.axet", name = "djvulibre", version.ref = "djvulibre" }
+flexmark = { group = "com.vladsch.flexmark", name = "flexmark", version.ref = "flexmark" }
+androidx-palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "paletteKtx" }
 
 
 [plugins]

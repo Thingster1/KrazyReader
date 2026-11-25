@@ -10,11 +10,11 @@ plugins {
 }
 
 android {
-  namespace = "com.example"
+  namespace = "krazy.books.reader"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.folioreader.xkmqzp"
+    applicationId = "krazy.books.reader"
     minSdk = 24
     targetSdk = 36
     versionCode = 1
@@ -141,20 +141,20 @@ dependencies {
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
 
-  // Ebook reader, archive, media, security & parsing libraries
+  // Ebook reader, native engines, archive, media, security, markdown & color extraction libraries
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.session)
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.biometric)
   implementation(libs.androidx.webkit)
   implementation(libs.androidx.documentfile)
+  implementation(libs.androidx.palette.ktx)
+  implementation(libs.mupdf.fitz)
+  implementation(libs.sevenzipjbinding.android)
+  implementation(libs.djvulibre.aar)
+  implementation(libs.flexmark)
   implementation(libs.commons.compress)
-  implementation(libs.tukaani.xz)
-  implementation(libs.junrar)
   implementation(libs.androidsvg.aar)
-  implementation(libs.pdfbox.android) {
-    exclude(group = "org.bouncycastle", module = "bcprov-jdk15to18")
-  }
   implementation(libs.bouncycastle.prov)
   implementation(libs.jsoup)
 
