@@ -1,0 +1,6 @@
+{
+  "name": "Folio",
+  "description": "Multi-format native Android ebook, comic, document, and audiobook reader with Room library, WebView reflowable engine, fixed-layout viewer, dictionaries, cloud sync, and Argon2/biometric security.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

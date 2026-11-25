@@ -1,0 +1,344 @@
+package com.example.ui.reader.viewers
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.webkit.WebView
+import com.example.data.preferences.SettingsRepository
+import com.example.engine.comic.ComicArchiveReader
+import com.example.engine.fxl.FxlDocumentEngine
+import com.example.engine.reflowable.ChapterMeasurer
+import com.example.engine.reflowable.ReflowableBookEngine
+import com.example.model.BookFormat
+import com.example.model.BookMetadata
+import com.example.model.Locator
+import com.example.model.TocEntry
+import com.example.model.ViewerCategory
+import com.example.model.ViewerContract
+import com.example.services.audio.AudioPlayerController
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Concrete ViewerContract implementations cleanly separated from ReaderActivity:
+ * - ComicViewerHost
+ * - ReflowableViewerHost
+ * - FxlViewerHost
+ * - AudioViewerHost
+ */
+sealed class ActiveViewerHost(
+    val category: ViewerCategory,
+    val format: BookFormat
+) : ViewerContract {
+    protected val _locator = MutableStateFlow(Locator())
+    val locatorFlow: StateFlow<Locator> = _locator.asStateFlow()
+
+    protected val _metadata = MutableStateFlow(BookMetadata(title = "Loading...", format = format))
+    val metadataFlow: StateFlow<BookMetadata> = _metadata.asStateFlow()
+
+    protected val _toc = MutableStateFlow<List<TocEntry>>(emptyList())
+    val tocFlow: StateFlow<List<TocEntry>> = _toc.asStateFlow()
+
+    protected val _settingsTick = MutableStateFlow(0)
+    val settingsTick: StateFlow<Int> = _settingsTick.asStateFlow()
+
+    override fun currentLocator(): Locator = _locator.value
+    override fun progressFraction(): Float = _locator.value.progressFraction
+    override fun toc(): List<TocEntry> = _toc.value
+    override fun applySettings() {
+        _settingsTick.value += 1
+    }
+}
+
+class ComicViewerHost(
+    private val context: Context,
+    format: BookFormat,
+    private val settingsRepo: SettingsRepository
+) : ActiveViewerHost(ViewerCategory.COMIC, format) {
+
+    var reader: ComicArchiveReader? = null
+        private set
+
+    override suspend fun open(uri: Uri, locator: Locator?) {
+        val archive = ComicArchiveReader(context, uri, format)
+        val (meta, tocList) = archive.openIndex()
+        reader = archive
+        _metadata.value = meta
+        _toc.value = tocList
+        val initialIdx = (locator?.pageIndex ?: 0).coerceIn(0, (archive.pageCount - 1).coerceAtLeast(0))
+        updatePage(initialIdx)
+    }
+
+    override suspend fun next(): Boolean {
+        val total = reader?.pageCount ?: return false
+        val step = stepSize()
+        val nextIdx = (_locator.value.pageIndex + step).coerceAtMost(total - 1)
+        if (nextIdx == _locator.value.pageIndex) return false
+        updatePage(nextIdx)
+        return true
+    }
+
+    override suspend fun prev(): Boolean {
+        val step = stepSize()
+        val prevIdx = (_locator.value.pageIndex - step).coerceAtLeast(0)
+        if (prevIdx == _locator.value.pageIndex) return false
+        updatePage(prevIdx)
+        return true
+    }
+
+    override suspend fun goTo(locator: Locator) {
+        val total = reader?.pageCount ?: return
+        val idx = locator.pageIndex.coerceIn(0, (total - 1).coerceAtLeast(0))
+        updatePage(idx)
+    }
+
+    private fun stepSize(): Int {
+        val s = settingsRepo.comicSettings.value
+        if (s.layoutMode != com.example.model.ComicLayoutMode.TWO_PAGE) return 1
+        if (s.skipCoverInTwoPage && _locator.value.pageIndex == 0) return 1
+        return 2
+    }
+
+    fun updatePage(index: Int) {
+        val total = (reader?.pageCount ?: 1).coerceAtLeast(1)
+        val clamped = index.coerceIn(0, total - 1)
+        val title = _toc.value.getOrNull(clamped)?.title ?: "Page ${clamped + 1}"
+        _locator.value = Locator(
+            progressFraction = if (total <= 1) 1f else clamped.toFloat() / (total - 1),
+            pageIndex = clamped,
+            entryIndex = clamped,
+            chapterTitle = title
+        )
+    }
+
+    suspend fun loadPage(index: Int, w: Int, h: Int): Bitmap? = reader?.getPageBitmap(index, w, h)
+
+    override suspend fun selectedText(): String? = null
+
+    override fun release() {
+        reader?.close()
+        reader = null
+    }
+}
+
+class ReflowableViewerHost(
+    private val context: Context,
+    format: BookFormat,
+    private val settingsRepo: SettingsRepository
+) : ActiveViewerHost(ViewerCategory.REFLOWABLE, format) {
+
+    var engine: ReflowableBookEngine? = null
+        private set
+    val chapterMeasurer = ChapterMeasurer()
+
+    @Volatile
+    var webViewRef: WebView? = null
+
+    @Volatile
+    var lastSelectedText: String = ""
+
+    private val _currentHtml = MutableStateFlow("")
+    val currentHtml: StateFlow<String> = _currentHtml.asStateFlow()
+
+    override suspend fun open(uri: Uri, locator: Locator?) {
+        val thresholdKb = settingsRepo.rflSettings.value.chapterByteThresholdKb
+        val eng = ReflowableBookEngine(context, uri, format, thresholdKb)
+        eng.isJsAllowedFlag = settingsRepo.securitySettings.value.allowBookJs
+        val (meta, tocList) = eng.open()
+        engine = eng
+        _metadata.value = meta
+        _toc.value = tocList
+        val targetChapter = (locator?.chapterIndex ?: 0).coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
+        loadChapter(targetChapter, locator?.scrollOffsetRatio ?: 0f)
+        chapterMeasurer.measureAll(eng.chapters, settingsRepo.rflSettings.value, 412, 860)
+    }
+
+    suspend fun loadChapter(index: Int, scrollRatio: Float = 0f) {
+        val eng = engine ?: return
+        val clamped = index.coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
+        val settings = settingsRepo.rflSettings.value
+        val allowJs = settingsRepo.securitySettings.value.allowBookJs
+        eng.isJsAllowedFlag = allowJs
+        _currentHtml.value = eng.getStyledChapterHtml(clamped, settings, allowJs)
+        val total = eng.chapters.size.coerceAtLeast(1)
+        val title = eng.chapters.getOrNull(clamped)?.title ?: "Chapter ${clamped + 1}"
+        _locator.value = Locator(
+            progressFraction = (clamped + scrollRatio) / total.toFloat(),
+            chapterIndex = clamped,
+            scrollOffsetRatio = scrollRatio,
+            cfi = "chapter:$clamped",
+            chapterTitle = title
+        )
+    }
+
+    override suspend fun next(): Boolean {
+        val total = engine?.chapters?.size ?: return false
+        val current = _locator.value.chapterIndex
+        if (current + 1 >= total) return false
+        loadChapter(current + 1)
+        return true
+    }
+
+    override suspend fun prev(): Boolean {
+        val current = _locator.value.chapterIndex
+        if (current <= 0) return false
+        loadChapter(current - 1)
+        return true
+    }
+
+    override suspend fun goTo(locator: Locator) {
+        loadChapter(locator.chapterIndex, locator.scrollOffsetRatio)
+    }
+
+    override fun applySettings() {
+        super.applySettings()
+        engine?.let { eng ->
+            chapterMeasurer.measureAll(eng.chapters, settingsRepo.rflSettings.value, 412, 860)
+        }
+    }
+
+    override suspend fun selectedText(): String? = lastSelectedText.takeIf { it.isNotBlank() }
+
+    override fun release() {
+        chapterMeasurer.release()
+        webViewRef?.destroy()
+        webViewRef = null
+        engine?.close()
+        engine = null
+    }
+}
+
+class FxlViewerHost(
+    private val context: Context,
+    format: BookFormat,
+    private val settingsRepo: SettingsRepository
+) : ActiveViewerHost(ViewerCategory.FXL, format) {
+
+    var engine: FxlDocumentEngine? = null
+        private set
+
+    override suspend fun open(uri: Uri, locator: Locator?) {
+        val eng = FxlDocumentEngine(context, uri, format)
+        val (meta, tocList) = eng.open()
+        engine = eng
+        _metadata.value = meta
+        _toc.value = tocList
+        val target = (locator?.pageIndex ?: 0).coerceIn(0, (eng.pageCount - 1).coerceAtLeast(0))
+        updatePage(target)
+    }
+
+    override suspend fun next(): Boolean {
+        val total = engine?.pageCount ?: return false
+        val step = if (isTwoPage()) {
+            if (isSkipCover() && _locator.value.pageIndex == 0) 1 else 2
+        } else 1
+        val nextIdx = (_locator.value.pageIndex + step).coerceAtMost(total - 1)
+        if (nextIdx == _locator.value.pageIndex) return false
+        updatePage(nextIdx)
+        return true
+    }
+
+    override suspend fun prev(): Boolean {
+        val step = if (isTwoPage()) 2 else 1
+        val prevIdx = (_locator.value.pageIndex - step).coerceAtLeast(0)
+        if (prevIdx == _locator.value.pageIndex) return false
+        updatePage(prevIdx)
+        return true
+    }
+
+    override suspend fun goTo(locator: Locator) {
+        val total = engine?.pageCount ?: return
+        updatePage(locator.pageIndex.coerceIn(0, (total - 1).coerceAtLeast(0)))
+    }
+
+    fun updatePage(index: Int) {
+        val total = (engine?.pageCount ?: 1).coerceAtLeast(1)
+        val clamped = index.coerceIn(0, total - 1)
+        _locator.value = Locator(
+            progressFraction = if (total <= 1) 1f else clamped.toFloat() / (total - 1),
+            pageIndex = clamped,
+            chapterTitle = "Page ${clamped + 1} of $total"
+        )
+    }
+
+    fun isTwoPage(): Boolean = when (format) {
+        BookFormat.PDF -> settingsRepo.pdfSettings.value.twoPageMode
+        BookFormat.DJVU -> settingsRepo.djvuSettings.value.twoPageMode
+        BookFormat.XPS -> settingsRepo.xpsSettings.value.twoPageMode
+        BookFormat.SVG -> settingsRepo.svgSettings.value.twoPageMode
+        else -> false
+    }
+
+    fun isSkipCover(): Boolean = when (format) {
+        BookFormat.PDF -> settingsRepo.pdfSettings.value.skipCoverInTwoPage
+        BookFormat.DJVU -> settingsRepo.djvuSettings.value.skipCoverInTwoPage
+        BookFormat.XPS -> settingsRepo.xpsSettings.value.skipCoverInTwoPage
+        BookFormat.SVG -> settingsRepo.svgSettings.value.skipCoverInTwoPage
+        else -> true
+    }
+
+    override suspend fun selectedText(): String? {
+        return engine?.extractPageText(_locator.value.pageIndex)?.takeIf { it.isNotBlank() }
+    }
+
+    override fun release() {
+        engine?.close()
+        engine = null
+    }
+}
+
+class AudioViewerHost(
+    private val context: Context,
+    format: BookFormat,
+    private val settingsRepo: SettingsRepository
+) : ActiveViewerHost(ViewerCategory.AUDIO, format) {
+
+    private var audioUri: Uri? = null
+
+    override suspend fun open(uri: Uri, locator: Locator?) {
+        audioUri = uri
+        val title = (uri.lastPathSegment ?: "Audiobook").substringBeforeLast('.')
+        _metadata.value = BookMetadata(title = title, format = format)
+        _toc.value = listOf(TocEntry("audio_0", title, Locator(0f, audioPositionMs = 0L, chapterTitle = title)))
+        AudioPlayerController.playUri(context, uri, title, locator?.audioPositionMs ?: 0L)
+        AudioPlayerController.setSpeed(settingsRepo.audioSettings.value.playbackSpeed)
+    }
+
+    override suspend fun next(): Boolean {
+        val s = settingsRepo.audioSettings.value
+        AudioPlayerController.skip(s.skipUnit, forward = true, settings = s)
+        syncLocatorFromAudio()
+        return true
+    }
+
+    override suspend fun prev(): Boolean {
+        val s = settingsRepo.audioSettings.value
+        AudioPlayerController.skip(s.skipUnit, forward = false, settings = s)
+        syncLocatorFromAudio()
+        return true
+    }
+
+    override suspend fun goTo(locator: Locator) {
+        AudioPlayerController.seekTo(locator.audioPositionMs)
+        syncLocatorFromAudio()
+    }
+
+    override fun currentLocator(): Locator {
+        syncLocatorFromAudio()
+        return _locator.value
+    }
+
+    private fun syncLocatorFromAudio() {
+        val st = AudioPlayerController.state.value
+        val dur = st.durationMs.coerceAtLeast(1L)
+        _locator.value = Locator(
+            progressFraction = (st.positionMs.toFloat() / dur).coerceIn(0f, 1f),
+            audioPositionMs = st.positionMs,
+            chapterTitle = st.title
+        )
+    }
+
+    override suspend fun selectedText(): String? = null
+    override fun release() = Unit
+}

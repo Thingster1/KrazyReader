@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Folio</string>
+    <string name="library_title">Library</string>
+    <string name="shelves_title">Shelves</string>
+    <string name="companion_title">Companion</string>
+    <string name="settings_title">Settings</string>
+    <string name="import_book">Import Book</string>
+    <string name="add_folder">Watch Folder</string>
+    <string name="missing_files_title">Missing Files Detected</string>
+    <string name="rescan_parent">Rescan Parent Folder</string>
+    <string name="scan_all_dirs">Scan All Directories</string>
+    <string name="ignore_unlisted">Ignore Unlisted Files</string>
+    <string name="security_unlock_title">Unlock Folio</string>
+    <string name="security_use_biometric">Use Biometric</string>
+    <string name="pdf_reflow_save_title">Save Reflowed EPUB Copy?</string>
+    <string name="error_corrupt_file">Unable to open file cleanly. It may be corrupt or unsupported.</string>
+</resources>
