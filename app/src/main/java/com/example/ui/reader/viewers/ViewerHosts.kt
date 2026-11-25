@@ -43,6 +43,13 @@ sealed class ActiveViewerHost(
     protected val _settingsTick = MutableStateFlow(0)
     val settingsTick: StateFlow<Int> = _settingsTick.asStateFlow()
 
+    protected val _turnEpoch = MutableStateFlow(0)
+    val turnEpoch: StateFlow<Int> = _turnEpoch.asStateFlow()
+
+    @Volatile
+    var lastTurnDirection: Int = 0
+        protected set
+
     override fun currentLocator(): Locator = _locator.value
     override fun progressFraction(): Float = _locator.value.progressFraction
     override fun toc(): List<TocEntry> = _toc.value
@@ -75,6 +82,8 @@ class ComicViewerHost(
         val step = stepSize()
         val nextIdx = (_locator.value.pageIndex + step).coerceAtMost(total - 1)
         if (nextIdx == _locator.value.pageIndex) return false
+        lastTurnDirection = 1
+        _turnEpoch.value += 1
         updatePage(nextIdx)
         return true
     }
@@ -83,6 +92,8 @@ class ComicViewerHost(
         val step = stepSize()
         val prevIdx = (_locator.value.pageIndex - step).coerceAtLeast(0)
         if (prevIdx == _locator.value.pageIndex) return false
+        lastTurnDirection = -1
+        _turnEpoch.value += 1
         updatePage(prevIdx)
         return true
     }
@@ -90,6 +101,8 @@ class ComicViewerHost(
     override suspend fun goTo(locator: Locator) {
         val total = reader?.pageCount ?: return
         val idx = locator.pageIndex.coerceIn(0, (total - 1).coerceAtLeast(0))
+        lastTurnDirection = 0
+        _turnEpoch.value += 1
         updatePage(idx)
     }
 
@@ -176,6 +189,8 @@ class ReflowableViewerHost(
         val total = engine?.chapters?.size ?: return false
         val current = _locator.value.chapterIndex
         if (current + 1 >= total) return false
+        lastTurnDirection = 1
+        _turnEpoch.value += 1
         loadChapter(current + 1)
         return true
     }
@@ -183,11 +198,15 @@ class ReflowableViewerHost(
     override suspend fun prev(): Boolean {
         val current = _locator.value.chapterIndex
         if (current <= 0) return false
+        lastTurnDirection = -1
+        _turnEpoch.value += 1
         loadChapter(current - 1)
         return true
     }
 
     override suspend fun goTo(locator: Locator) {
+        lastTurnDirection = 0
+        _turnEpoch.value += 1
         loadChapter(locator.chapterIndex, locator.scrollOffsetRatio)
     }
 
@@ -235,6 +254,8 @@ class FxlViewerHost(
         } else 1
         val nextIdx = (_locator.value.pageIndex + step).coerceAtMost(total - 1)
         if (nextIdx == _locator.value.pageIndex) return false
+        lastTurnDirection = 1
+        _turnEpoch.value += 1
         updatePage(nextIdx)
         return true
     }
@@ -243,12 +264,16 @@ class FxlViewerHost(
         val step = if (isTwoPage()) 2 else 1
         val prevIdx = (_locator.value.pageIndex - step).coerceAtLeast(0)
         if (prevIdx == _locator.value.pageIndex) return false
+        lastTurnDirection = -1
+        _turnEpoch.value += 1
         updatePage(prevIdx)
         return true
     }
 
     override suspend fun goTo(locator: Locator) {
         val total = engine?.pageCount ?: return
+        lastTurnDirection = 0
+        _turnEpoch.value += 1
         updatePage(locator.pageIndex.coerceIn(0, (total - 1).coerceAtLeast(0)))
     }
 

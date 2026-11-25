@@ -33,6 +33,25 @@ data class SettingValue<T>(
 enum class RflDisplayMode { PAGE, SCROLL }
 
 @Serializable
+enum class RflFontFace(val label: String, val cssFamily: String, val assetFontName: String?) {
+    BOOK_DEFAULT("Book Default", "inherit", null),
+    LITERATA("Literata", "'KrazyLiterata', Georgia, serif", "literata.ttf"),
+    PLUS_JAKARTA("Plus Jakarta", "'KrazyJakarta', sans-serif", "plus_jakarta_sans.ttf"),
+    JETBRAINS_MONO("JetBrains Mono", "'KrazyMono', monospace", "jetbrains_mono.ttf"),
+    SERIF("System Serif", "Georgia, 'Times New Roman', serif", null),
+    SANS_SERIF("System Sans", "-apple-system, Roboto, sans-serif", null),
+    MONOSPACE("Monospace", "monospace", null)
+}
+
+@Serializable
+enum class PageTurnAnimation(val label: String) {
+    NONE("None"),
+    SLIDE("Slide"),
+    FADE("Fade"),
+    CURL("Page Curl")
+}
+
+@Serializable
 enum class RflBackgroundType {
     SOLID,
     TEXTURE_PAPER,
@@ -44,6 +63,8 @@ enum class RflBackgroundType {
 
 @Serializable
 data class RflSettings(
+    val fontFace: SettingValue<RflFontFace> = SettingValue(false, RflFontFace.LITERATA, RflFontFace.BOOK_DEFAULT),
+    val pageTurnAnimation: SettingValue<PageTurnAnimation> = SettingValue(false, PageTurnAnimation.SLIDE, PageTurnAnimation.NONE),
     val fontSizeEm: SettingValue<Float> = SettingValue(false, 1.1f, 1.0f),
     val lineHeightEm: SettingValue<Float> = SettingValue(false, 1.5f, 1.4f),
     val paragraphSpacingEm: SettingValue<Float> = SettingValue(false, 0.6f, 0.5f),
@@ -134,6 +155,8 @@ enum class TocViewMode { LIST, GRID }
 
 @Serializable
 data class ToolbarSettings(
+    val tapToTurnPages: Boolean = true,
+    val swipeToTurnPages: Boolean = true,
     val iconSizeDp: Int = 24,
     val baseFontSizeSp: Float = 12f,
     val tocBumpStepIndex: Int = 0, // 0 = +8sp, steps down by 5% each step to 0%

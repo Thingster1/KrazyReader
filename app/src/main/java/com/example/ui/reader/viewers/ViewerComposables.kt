@@ -3,20 +3,19 @@ package com.example.ui.reader.viewers
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
-import android.view.ActionMode
-import android.view.Menu
-import android.view.MenuItem
-import android.webkit.JavascriptInterface
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -91,8 +90,10 @@ import com.example.model.ComicLayoutMode
 import com.example.model.ComicSettings
 import com.example.model.DjvuSettings
 import com.example.model.PageDirection
+import com.example.model.PageTurnAnimation
 import com.example.model.PdfSettings
 import com.example.model.RflBackgroundType
+import com.example.model.RflDisplayMode
 import com.example.model.RflSettings
 import com.example.model.SecuritySettings
 import com.example.model.SvgSettings
@@ -101,7 +102,7 @@ import com.example.services.audio.AudioPlayerController
 import com.example.services.sync.BrowserBridge
 import com.example.ui.components.CoverImage
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
+import kotlin.math.abs
 
 /**
  * Conditional Cut/Paste helper class: only reveals Cut/Paste actions when an editable
@@ -164,6 +165,8 @@ fun ComicViewerSurface(
     host: ComicViewerHost,
     comicSettings: ComicSettings,
     rflBgThemeHex: Long,
+    tapToTurnPages: Boolean,
+    swipeToTurnPages: Boolean,
     onTapLeft: () -> Unit,
     onTapCenter: () -> Unit,
     onTapRight: () -> Unit
@@ -198,13 +201,42 @@ fun ComicViewerSurface(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(comicSettings.zoomLock, comicSettings.direction) {
+            .pointerInput(tapToTurnPages, comicSettings.zoomLock, comicSettings.direction) {
                 detectTapGestures { tap ->
                     val xRatio = tap.x / size.width
                     when {
-                        xRatio < 0.28f -> onTapLeft()
-                        xRatio > 0.72f -> onTapRight()
+                        tapToTurnPages && xRatio < 0.28f -> onTapLeft()
+                        tapToTurnPages && xRatio > 0.72f -> onTapRight()
                         else -> onTapCenter()
+                    }
+                }
+            }
+            .pointerInput(swipeToTurnPages, comicSettings.direction, comicSettings.layoutMode, comicSettings.zoomLock, scale) {
+                if (swipeToTurnPages && comicSettings.layoutMode != ComicLayoutMode.SCROLL && scale <= 1.05f) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lastPos = down.position
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            val delta = change.position - lastPos
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            lastPos = change.position
+                        }
+                        val threshold = 70f
+                        if (comicSettings.direction == PageDirection.HORIZONTAL) {
+                            if (abs(totalDx) > abs(totalDy) && abs(totalDx) > threshold) {
+                                if (totalDx < 0f) onTapRight() else onTapLeft()
+                            }
+                        } else {
+                            if (abs(totalDy) > abs(totalDx) && abs(totalDy) > threshold) {
+                                if (totalDy < 0f) onTapRight() else onTapLeft()
+                            }
+                        }
                     }
                 }
             }
@@ -322,12 +354,14 @@ private fun ComicBitmapPage(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun ReflowableViewerSurface(
     host: ReflowableViewerHost,
     rflSettings: RflSettings,
     securitySettings: SecuritySettings,
+    tapToTurnPages: Boolean,
+    swipeToTurnPages: Boolean,
     onTapLeft: () -> Unit,
     onTapCenter: () -> Unit,
     onTapRight: () -> Unit,
@@ -337,6 +371,7 @@ fun ReflowableViewerSurface(
     val html by host.currentHtml.collectAsState()
     val meta by host.metadataFlow.collectAsState()
     val settingsTick by host.settingsTick.collectAsState()
+    val turnEpoch by host.turnEpoch.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -357,6 +392,28 @@ fun ReflowableViewerSurface(
     LaunchedEffect(settingsTick, securitySettings.allowBookJs) {
         host.loadChapter(locator.chapterIndex, locator.scrollOffsetRatio)
     }
+
+    // Smooth single-WebView page turn animation state
+    val effectiveAnim = rflSettings.pageTurnAnimation.effective()
+    val animProgress = remember { Animatable(1f) }
+    LaunchedEffect(turnEpoch, locator.chapterIndex) {
+        if (turnEpoch > 0 && effectiveAnim != PageTurnAnimation.NONE) {
+            animProgress.snapTo(0f)
+            animProgress.animateTo(1f, animationSpec = tween(durationMillis = 230))
+        } else {
+            animProgress.snapTo(1f)
+        }
+    }
+
+    // Keep fresh lambdas for WebView touch gesture listener
+    var isSelectionModeActive by remember { mutableStateOf(false) }
+    val latestTapTurn = androidx.compose.runtime.rememberUpdatedState(tapToTurnPages)
+    val latestSwipeTurn = androidx.compose.runtime.rememberUpdatedState(swipeToTurnPages)
+    val latestDirection = androidx.compose.runtime.rememberUpdatedState(rflSettings.direction)
+    val latestDisplayMode = androidx.compose.runtime.rememberUpdatedState(rflSettings.displayMode)
+    val latestOnLeft = androidx.compose.runtime.rememberUpdatedState(onTapLeft)
+    val latestOnCenter = androidx.compose.runtime.rememberUpdatedState(onTapCenter)
+    val latestOnRight = androidx.compose.runtime.rememberUpdatedState(onTapRight)
 
     Box(
         modifier = Modifier
@@ -382,42 +439,131 @@ fun ReflowableViewerSurface(
             Modifier.fillMaxSize()
         }
 
-        Box(modifier = frameModifier) {
+        val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
+        val p = animProgress.value
+        val animatedModifier = frameModifier.graphicsLayer {
+            when (effectiveAnim) {
+                PageTurnAnimation.NONE -> Unit
+                PageTurnAnimation.FADE -> {
+                    alpha = 0.25f + 0.75f * p
+                }
+                PageTurnAnimation.SLIDE -> {
+                    if (rflSettings.direction == PageDirection.HORIZONTAL) {
+                        translationX = turnDir * (1f - p) * size.width * 0.35f
+                    } else {
+                        translationY = turnDir * (1f - p) * size.height * 0.25f
+                    }
+                    alpha = 0.55f + 0.45f * p
+                }
+                PageTurnAnimation.CURL -> {
+                    cameraDistance = 16f * density
+                    rotationY = -turnDir * (1f - p) * 26f
+                    scaleX = 0.94f + 0.06f * p
+                    alpha = 0.45f + 0.55f * p
+                }
+            }
+        }
+
+        Box(modifier = animatedModifier) {
             AndroidView(
                 factory = { ctx ->
-                    WebView(ctx).apply {
+                    KrazyWebView(ctx).apply {
                         setBackgroundColor(AndroidColor.TRANSPARENT)
-                        settings.javaScriptEnabled = true // Needed for FolioBridge; book <script> tags are stripped when allowBookJs is false
+                        settings.javaScriptEnabled = true // Needed for KrazyBridge; book <script> tags are stripped when allowBookJs is false
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         settings.useWideViewPort = meta.isFixedLayoutRfxl
                         settings.loadWithOverviewMode = meta.isFixedLayoutRfxl
+                        isLongClickable = true
 
-                        addJavascriptInterface(
-                            object {
-                                @JavascriptInterface
-                                fun onSelectionChanged(text: String) {
-                                    host.lastSelectedText = text
-                                    post { onSelectionChanged(text) }
-                                }
-
-                                @JavascriptInterface
-                                fun onLinkClicked(href: String) {
-                                    post {
-                                        if (href.startsWith("http://") || href.startsWith("https://")) {
-                                            onExternalLink(href)
-                                        } else {
-                                            val chIdx = host.engine?.resolveInternalLinkChapterIndex(href)
-                                            if (chIdx != null) {
-                                                scope.launch { host.loadChapter(chIdx) }
-                                            }
-                                        }
+                        val jsBridge = WebViewJsInterface(
+                            onSelection = { txt ->
+                                host.lastSelectedText = txt
+                                onSelectionChanged(txt)
+                            },
+                            onLink = { href ->
+                                if (href.startsWith("http://") || href.startsWith("https://")) {
+                                    onExternalLink(href)
+                                } else {
+                                    val chIdx = host.engine?.resolveInternalLinkChapterIndex(href)
+                                    if (chIdx != null) {
+                                        scope.launch { host.loadChapter(chIdx) }
                                     }
                                 }
-                            },
-                            "FolioBridge"
+                            }
                         )
+                        addJavascriptInterface(jsBridge, WebViewJsInterface.BRIDGE_NAME)
+
+                        onSelectionActionMode = { active ->
+                            isSelectionModeActive = active
+                            if (!active) {
+                                host.lastSelectedText = ""
+                                onSelectionChanged("")
+                            }
+                        }
+                        onPollSelectionText = {
+                            evaluateJavascript("(function(){ var s = window.getSelection(); return s ? s.toString() : ''; })()") { raw ->
+                                val cleaned = raw?.trim()?.removeSurrounding("\"")?.replace("\\n", "\n")?.trim().orEmpty()
+                                if (cleaned.isNotBlank()) {
+                                    host.lastSelectedText = cleaned
+                                    onSelectionChanged(cleaned)
+                                }
+                            }
+                        }
+
+                        val gestureDetector = GestureDetector(
+                            ctx,
+                            object : GestureDetector.SimpleOnGestureListener() {
+                                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                                    if (isSelectionModeActive) return false
+                                    val hit = hitTestResult
+                                    if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                                        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                                    ) {
+                                        return false
+                                    }
+                                    val w = width.coerceAtLeast(1)
+                                    val xRatio = e.x / w.toFloat()
+                                    when {
+                                        latestTapTurn.value && xRatio < 0.28f -> latestOnLeft.value.invoke()
+                                        latestTapTurn.value && xRatio > 0.72f -> latestOnRight.value.invoke()
+                                        else -> latestOnCenter.value.invoke()
+                                    }
+                                    return true
+                                }
+
+                                override fun onFling(
+                                    e1: MotionEvent?,
+                                    e2: MotionEvent,
+                                    velocityX: Float,
+                                    velocityY: Float
+                                ): Boolean {
+                                    if (!latestSwipeTurn.value || isSelectionModeActive || e1 == null) return false
+                                    val dx = e2.x - e1.x
+                                    val dy = e2.y - e1.y
+                                    val distThreshold = 90f
+                                    if (latestDirection.value == PageDirection.HORIZONTAL) {
+                                        if (abs(dx) > abs(dy) && abs(dx) > distThreshold) {
+                                            if (dx < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
+                                            return true
+                                        }
+                                    } else if (latestDisplayMode.value == RflDisplayMode.PAGE) {
+                                        if (abs(dy) > abs(dx) && abs(dy) > distThreshold) {
+                                            if (dy < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
+                                            return true
+                                        }
+                                    }
+                                    return false
+                                }
+                            }
+                        )
+
+                        setOnTouchListener { _, event ->
+                            gestureDetector.onTouchEvent(event)
+                            // Always return false so WebView retains long-press selection handles, scroll, and link clicks!
+                            false
+                        }
 
                         webViewClient = object : WebViewClient() {
                             override fun shouldInterceptRequest(
@@ -442,8 +588,6 @@ fun ReflowableViewerSurface(
                             }
                         }
 
-                        // Custom ActionMode callback retaining default items while adding Dictionary trigger
-                        setOnLongClickListener { false }
                         host.webViewRef = this
                     }
                 },
@@ -462,28 +606,6 @@ fun ReflowableViewerSurface(
                 },
                 modifier = Modifier.fillMaxSize()
             )
-
-            // Non-obstructive tap zones for center toolbar toggle and edge page turns
-            Row(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    modifier = Modifier
-                        .width(56.dp)
-                        .fillMaxHeight()
-                        .pointerInput(Unit) { detectTapGestures { onTapLeft() } }
-                )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .pointerInput(Unit) { detectTapGestures(onTap = { onTapCenter() }) }
-                )
-                Box(
-                    modifier = Modifier
-                        .width(56.dp)
-                        .fillMaxHeight()
-                        .pointerInput(Unit) { detectTapGestures { onTapRight() } }
-                )
-            }
         }
     }
 }
@@ -495,6 +617,8 @@ fun FxlViewerSurface(
     djvuSettings: DjvuSettings,
     xpsSettings: XpsSettings,
     svgSettings: SvgSettings,
+    tapToTurnPages: Boolean,
+    swipeToTurnPages: Boolean,
     onTapLeft: () -> Unit,
     onTapCenter: () -> Unit,
     onTapRight: () -> Unit
@@ -502,6 +626,13 @@ fun FxlViewerSurface(
     val locator by host.locatorFlow.collectAsState()
     val totalPages = host.engine?.pageCount ?: 1
 
+    val direction = when (host.format) {
+        BookFormat.PDF -> pdfSettings.direction
+        BookFormat.DJVU -> djvuSettings.direction
+        BookFormat.XPS -> xpsSettings.direction
+        BookFormat.SVG -> svgSettings.direction
+        else -> PageDirection.HORIZONTAL
+    }
     val zoomLock = when (host.format) {
         BookFormat.PDF -> pdfSettings.zoomLock
         BookFormat.DJVU -> djvuSettings.zoomLock
@@ -537,13 +668,42 @@ fun FxlViewerSurface(
         modifier = Modifier
             .fillMaxSize()
             .background(if (invertNight) Color(0xFF0B0F17) else Color(0xFF1F2937))
-            .pointerInput(zoomLock) {
+            .pointerInput(tapToTurnPages, zoomLock) {
                 detectTapGestures { tap ->
                     val xRatio = tap.x / size.width
                     when {
-                        xRatio < 0.25f -> onTapLeft()
-                        xRatio > 0.75f -> onTapRight()
+                        tapToTurnPages && xRatio < 0.25f -> onTapLeft()
+                        tapToTurnPages && xRatio > 0.75f -> onTapRight()
                         else -> onTapCenter()
+                    }
+                }
+            }
+            .pointerInput(swipeToTurnPages, direction, zoomLock, scale) {
+                if (swipeToTurnPages && scale <= 1.05f) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lastPos = down.position
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            val delta = change.position - lastPos
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            lastPos = change.position
+                        }
+                        val threshold = 70f
+                        if (direction == PageDirection.HORIZONTAL) {
+                            if (abs(totalDx) > abs(totalDy) && abs(totalDx) > threshold) {
+                                if (totalDx < 0f) onTapRight() else onTapLeft()
+                            }
+                        } else {
+                            if (abs(totalDy) > abs(totalDx) && abs(totalDy) > threshold) {
+                                if (totalDy < 0f) onTapRight() else onTapLeft()
+                            }
+                        }
                     }
                 }
             }

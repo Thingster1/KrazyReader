@@ -1,9 +1,12 @@
 package com.example.ui.library
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
@@ -29,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -45,10 +49,14 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.LibraryAdd
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Workspaces
 import androidx.compose.material3.Button
@@ -58,20 +66,25 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -80,12 +93,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import coil.compose.AsyncImage
 import com.example.FolioApplication
 import com.example.R
@@ -94,6 +110,7 @@ import com.example.model.BookFormat
 import com.example.model.LibraryBgMode
 import com.example.model.LibrarySortBy
 import com.example.model.LibraryViewMode
+import com.example.services.permissions.AppPermissions
 import com.example.services.security.SecurityManager
 import com.example.services.sync.CloudSyncManager
 import com.example.ui.companion.CompanionOverlay
@@ -101,11 +118,15 @@ import com.example.ui.companion.CompanionTab
 import com.example.ui.components.CoverImage
 import com.example.ui.components.MetadataLinkText
 import com.example.ui.components.MetadataShelfField
+import com.example.ui.components.PermissionsRequestDialog
 import com.example.ui.components.SecurityLockOverlay
 import com.example.ui.components.ShelfLinkQuery
+import com.example.ui.components.StorageWalkerFullScreen
+import com.example.ui.components.StorageWalkerMode
 import com.example.ui.reader.ReaderActivity
 import com.example.ui.theme.FolioTheme
 import kotlinx.coroutines.flow.debounce
+import java.io.File
 
 class LibraryActivity : FragmentActivity() {
 
@@ -113,19 +134,8 @@ class LibraryActivity : FragmentActivity() {
     private lateinit var app: FolioApplication
 
     private var pendingSdrBook: BookEntity? = null
+    private var pendingSdrExportName: String? = null
     private var pendingSdrExportContent: String? = null
-
-    private val openBookLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) viewModel.importBookUri(uri)
-    }
-
-    private val watchFolderLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) viewModel.addWatchedFolder(treeUri)
-    }
 
     // Zero-permission Photo Picker for Library background image
     private val pickBgImageLauncher = registerForActivityResult(
@@ -134,28 +144,6 @@ class LibraryActivity : FragmentActivity() {
         if (uri != null) {
             viewModel.updateThemeSettings(LibraryBgMode.IMAGE_ADAPTIVE, imageUri = uri.toString())
         }
-    }
-
-    private val importSdrLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        val target = pendingSdrBook
-        if (uri != null && target != null) {
-            viewModel.importKoReaderSdr(target, uri)
-        }
-        pendingSdrBook = null
-    }
-
-    private val exportSdrLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri ->
-        val content = pendingSdrExportContent
-        if (uri != null && content != null) {
-            runCatching {
-                contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray()) }
-            }
-        }
-        pendingSdrExportContent = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -192,12 +180,71 @@ class LibraryActivity : FragmentActivity() {
             var showSyncPanel by remember { mutableStateOf(false) }
             var showThemePanel by remember { mutableStateOf(false) }
             var showCompanion by remember { mutableStateOf(false) }
+            var showFabQuickMenu by remember { mutableStateOf(false) }
+            var walkerRequest by remember { mutableStateOf<StorageWalkerMode?>(null) }
+            var walkerPurpose by remember { mutableStateOf("") } // "book", "folder", "sdr_import", "sdr_export"
             var editingBook by remember { mutableStateOf<BookEntity?>(null) }
             var showSortMenu by remember { mutableStateOf(false) }
             var newShelfName by remember { mutableStateOf("") }
 
-            BackHandler(enabled = showCompanion || showFoldersPanel || showSyncPanel || showThemePanel || editingBook != null || activeShelfLink != null) {
+            val lifecycleOwner = LocalLifecycleOwner.current
+            var hasAllFilesAccess by remember { mutableStateOf(AppPermissions.hasAllFilesAccess(this@LibraryActivity)) }
+            var hasPostNotifications by remember { mutableStateOf(AppPermissions.hasPostNotificationsPermission(this@LibraryActivity)) }
+            var showPermissionsDialog by remember { mutableStateOf(false) }
+            var requestedRuntimeOnLaunch by remember { mutableStateOf(false) }
+            var notifPromptAttempts by remember { mutableIntStateOf(0) }
+
+            val refreshPermissionsState = {
+                hasAllFilesAccess = AppPermissions.hasAllFilesAccess(this@LibraryActivity)
+                hasPostNotifications = AppPermissions.hasPostNotificationsPermission(this@LibraryActivity)
+                if (hasAllFilesAccess && hasPostNotifications) {
+                    showPermissionsDialog = false
+                }
+            }
+
+            val runtimePermissionsLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestMultiplePermissions()
+            ) {
+                refreshPermissionsState()
+                if (!hasAllFilesAccess || !hasPostNotifications) {
+                    showPermissionsDialog = true
+                }
+            }
+
+            val permissionSettingsLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) {
+                refreshPermissionsState()
+            }
+
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        refreshPermissionsState()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            LaunchedEffect(unlocked) {
+                if (unlocked && !requestedRuntimeOnLaunch) {
+                    requestedRuntimeOnLaunch = true
+                    val needed = AppPermissions.runtimePermissionsNeeded(this@LibraryActivity)
+                    if (needed.isNotEmpty()) {
+                        notifPromptAttempts++
+                        runtimePermissionsLauncher.launch(needed)
+                    } else if (!AppPermissions.hasAllRequiredPermissions(this@LibraryActivity)) {
+                        showPermissionsDialog = true
+                    }
+                }
+            }
+
+            BackHandler(enabled = showPermissionsDialog || walkerRequest != null || showFabQuickMenu || showCompanion || showFoldersPanel || showSyncPanel || showThemePanel || editingBook != null || activeShelfLink != null) {
                 when {
+                    showPermissionsDialog -> showPermissionsDialog = false
+                    walkerRequest != null -> walkerRequest = null
+                    showFabQuickMenu -> showFabQuickMenu = false
                     editingBook != null -> editingBook = null
                     showCompanion -> showCompanion = false
                     showFoldersPanel -> showFoldersPanel = false
@@ -216,7 +263,7 @@ class LibraryActivity : FragmentActivity() {
                             SecurityManager.showBiometricPrompt(
                                 activity = this@LibraryActivity,
                                 title = getString(R.string.security_unlock_title),
-                                subtitle = "Authenticate to access your Folio library",
+                                subtitle = "Authenticate to access your Krazy Reader library",
                                 onSuccess = {
                                     app.isSessionUnlocked = true
                                     unlocked = true
@@ -252,10 +299,13 @@ class LibraryActivity : FragmentActivity() {
                             containerColor = Color.Transparent,
                             floatingActionButton = {
                                 FloatingActionButton(
-                                    onClick = { openBookLauncher.launch(arrayOf("*/*")) },
+                                    onClick = { showFabQuickMenu = !showFabQuickMenu },
                                     modifier = Modifier.testTag("import_book_fab")
                                 ) {
-                                    Icon(Icons.Default.Add, contentDescription = getString(R.string.import_book))
+                                    Icon(
+                                        if (showFabQuickMenu) Icons.Default.Close else Icons.Default.Add,
+                                        contentDescription = getString(R.string.import_book)
+                                    )
                                 }
                             },
                             bottomBar = {
@@ -314,7 +364,7 @@ class LibraryActivity : FragmentActivity() {
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = activeShelfLink?.let { "${it.field.label}: ${it.value}" } ?: "Folio Library",
+                                            text = activeShelfLink?.let { "${it.field.label}: ${it.value}" } ?: "Krazy Reader Library",
                                             style = MaterialTheme.typography.headlineMedium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -403,6 +453,47 @@ class LibraryActivity : FragmentActivity() {
                                     }
                                 }
 
+                                if (!hasAllFilesAccess || !hasPostNotifications) {
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                                            .testTag("library_permissions_banner"),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                                        )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Security,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            val missingSummary = buildList {
+                                                if (!hasAllFilesAccess) add("All Files Access")
+                                                if (!hasPostNotifications) add("Notifications")
+                                            }.joinToString(" & ")
+                                            Text(
+                                                text = "$missingSummary permission needed",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = { showPermissionsDialog = true },
+                                                modifier = Modifier.testTag("open_permissions_dialog_button")
+                                            ) {
+                                                Text("Grant")
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Toggleable Shelves Parent Bar
                                 if (showShelvesRow) {
                                     Card(
@@ -444,8 +535,14 @@ class LibraryActivity : FragmentActivity() {
                                 // Library Books Content with percentage scroll persistence
                                 if (books.isEmpty()) {
                                     EmptyLibraryState(
-                                        onImportBook = { openBookLauncher.launch(arrayOf("*/*")) },
-                                        onWatchFolder = { watchFolderLauncher.launch(null) }
+                                        onImportBook = {
+                                            walkerPurpose = "book"
+                                            walkerRequest = StorageWalkerMode.PICK_BOOK
+                                        },
+                                        onWatchFolder = {
+                                            walkerPurpose = "folder"
+                                            walkerRequest = StorageWalkerMode.PICK_FOLDER
+                                        }
                                     )
                                 } else {
                                     LibraryBooksCollection(
@@ -481,6 +578,124 @@ class LibraryActivity : FragmentActivity() {
                             }
                         }
 
+                        // Bottom-corner Add Item Quick View: mounted folder names + bin icon to remove, plus single book & mount folder actions
+                        if (showFabQuickMenu) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.35f))
+                                    .clickable { showFabQuickMenu = false },
+                                contentAlignment = Alignment.BottomEnd
+                            ) {
+                                Card(
+                                    modifier = Modifier
+                                        .navigationBarsPadding()
+                                        .padding(end = 16.dp, bottom = 148.dp, start = 24.dp)
+                                        .widthIn(max = 340.dp)
+                                        .fillMaxWidth()
+                                        .clickable(enabled = false) {}
+                                        .testTag("fab_quick_view_menu"),
+                                    shape = RoundedCornerShape(20.dp),
+                                    elevation = CardDefaults.cardElevation(defaultElevation = 10.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            "Mounted Folders (${watchedFolders.size})",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (watchedFolders.isEmpty()) {
+                                            Text(
+                                                "No mounted folders yet",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        } else {
+                                            watchedFolders.take(5).forEach { folder ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(
+                                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                                            RoundedCornerShape(10.dp)
+                                                        )
+                                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.FolderOpen,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(18.dp),
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            folder.displayName,
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            "${folder.bookCount} books",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            viewModel.removeWatchedFolder(folder.uriString, folder.displayName)
+                                                        },
+                                                        modifier = Modifier.testTag("quick_remove_folder_${folder.uriString.hashCode()}")
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Delete,
+                                                            contentDescription = "Remove ${folder.displayName}",
+                                                            tint = MaterialTheme.colorScheme.error
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalDivider()
+
+                                        Button(
+                                            onClick = {
+                                                showFabQuickMenu = false
+                                                walkerPurpose = "book"
+                                                walkerRequest = StorageWalkerMode.PICK_BOOK
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("quick_add_single_book")
+                                        ) {
+                                            Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Add Single Book")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                showFabQuickMenu = false
+                                                walkerPurpose = "folder"
+                                                walkerRequest = StorageWalkerMode.PICK_FOLDER
+                                            },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("quick_mount_folder")
+                                        ) {
+                                            Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Mount Folder")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Library-only Missing Files Popup
                         if (showMissingPopup && missingBooks.isNotEmpty()) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -494,17 +709,22 @@ class LibraryActivity : FragmentActivity() {
                             }
                         }
 
+                        // Full-Screen Mounted Folders view (not a pop-up!)
                         if (showFoldersPanel) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                FolderWatcherPanel(
-                                    watchedFolders = watchedFolders,
-                                    formatCounts = formatCounts,
-                                    isScanning = isScanning,
-                                    onAddFolder = { watchFolderLauncher.launch(null) },
-                                    onScanAll = viewModel::scanAllFolders,
-                                    onDismiss = { showFoldersPanel = false }
-                                )
-                            }
+                            FolderWatcherFullScreenView(
+                                watchedFolders = watchedFolders,
+                                formatCounts = formatCounts,
+                                isScanning = isScanning,
+                                onAddFolder = {
+                                    walkerPurpose = "folder"
+                                    walkerRequest = StorageWalkerMode.PICK_FOLDER
+                                },
+                                onRemoveFolder = { folder ->
+                                    viewModel.removeWatchedFolder(folder.uriString, folder.displayName)
+                                },
+                                onScanAll = viewModel::scanAllFolders,
+                                onDismiss = { showFoldersPanel = false }
+                            )
                         }
 
                         if (showSyncPanel) {
@@ -542,11 +762,14 @@ class LibraryActivity : FragmentActivity() {
                                     onExportKoReaderSdr = { b ->
                                         val bms = allBookmarks.filter { it.bookId == b.id }
                                         pendingSdrExportContent = CloudSyncManager.exportKoReaderLua(b, bms)
-                                        exportSdrLauncher.launch("metadata.${b.format.lowercase()}.lua")
+                                        pendingSdrExportName = "metadata.${b.format.lowercase()}.lua"
+                                        walkerPurpose = "sdr_export"
+                                        walkerRequest = StorageWalkerMode.PICK_EXPORT_FOLDER
                                     },
                                     onImportKoReaderSdr = { b ->
                                         pendingSdrBook = b
-                                        importSdrLauncher.launch(arrayOf("*/*"))
+                                        walkerPurpose = "sdr_import"
+                                        walkerRequest = StorageWalkerMode.PICK_ANY_FILE
                                     },
                                     onDismiss = { editingBook = null }
                                 )
@@ -577,6 +800,97 @@ class LibraryActivity : FragmentActivity() {
                                 },
                                 onLongPressDictResult = {},
                                 onDismiss = { showCompanion = false }
+                            )
+                        }
+
+                        // Full-screen Custom Storage File & Folder Walker
+                        walkerRequest?.let { mode ->
+                            val title = when (walkerPurpose) {
+                                "folder" -> "Mount Folder"
+                                "sdr_import" -> "Import KOReader .sdr"
+                                "sdr_export" -> "Export .sdr to Folder"
+                                else -> "Open Book File"
+                            }
+                            StorageWalkerFullScreen(
+                                mode = mode,
+                                title = title,
+                                onFilePicked = { uri ->
+                                    when (walkerPurpose) {
+                                        "sdr_import" -> {
+                                            pendingSdrBook?.let { viewModel.importKoReaderSdr(it, uri) }
+                                            pendingSdrBook = null
+                                        }
+                                        else -> viewModel.importBookUri(uri)
+                                    }
+                                    walkerRequest = null
+                                },
+                                onFolderPicked = { folderUri ->
+                                    when (walkerPurpose) {
+                                        "sdr_export" -> {
+                                            val dirPath = folderUri.path
+                                            val name = pendingSdrExportName ?: "metadata.lua"
+                                            val content = pendingSdrExportContent
+                                            if (dirPath != null && content != null) {
+                                                runCatching { File(dirPath, name).writeText(content) }
+                                            }
+                                            pendingSdrExportContent = null
+                                            pendingSdrExportName = null
+                                        }
+                                        else -> viewModel.addWatchedFolder(folderUri)
+                                    }
+                                    walkerRequest = null
+                                },
+                                onDismiss = { walkerRequest = null }
+                            )
+                        }
+
+                        if (showPermissionsDialog) {
+                            PermissionsRequestDialog(
+                                hasAllFilesAccess = hasAllFilesAccess,
+                                hasPostNotifications = hasPostNotifications,
+                                onRequestAllFilesAccess = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        runCatching {
+                                            permissionSettingsLauncher.launch(
+                                                AppPermissions.buildAllFilesAccessIntent(this@LibraryActivity)
+                                            )
+                                        }.onFailure {
+                                            permissionSettingsLauncher.launch(
+                                                AppPermissions.buildAllFilesFallbackIntent()
+                                            )
+                                        }
+                                    } else {
+                                        val needed = AppPermissions.runtimePermissionsNeeded(this@LibraryActivity)
+                                        if (needed.isNotEmpty()) {
+                                            runtimePermissionsLauncher.launch(needed)
+                                        } else {
+                                            permissionSettingsLauncher.launch(
+                                                AppPermissions.buildAppDetailsSettingsIntent(this@LibraryActivity)
+                                            )
+                                        }
+                                    }
+                                },
+                                onRequestPostNotifications = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        val shouldOpenSettings = notifPromptAttempts > 1 &&
+                                            !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                                        if (shouldOpenSettings) {
+                                            permissionSettingsLauncher.launch(
+                                                AppPermissions.buildNotificationSettingsIntent(this@LibraryActivity)
+                                            )
+                                        } else {
+                                            notifPromptAttempts++
+                                            runtimePermissionsLauncher.launch(
+                                                arrayOf(Manifest.permission.POST_NOTIFICATIONS)
+                                            )
+                                        }
+                                    } else {
+                                        permissionSettingsLauncher.launch(
+                                            AppPermissions.buildNotificationSettingsIntent(this@LibraryActivity)
+                                        )
+                                    }
+                                },
+                                onDismiss = { showPermissionsDialog = false }
                             )
                         }
                     }

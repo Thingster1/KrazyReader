@@ -1,10 +1,12 @@
 package com.example.ui.reader
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -65,10 +67,13 @@ import com.example.model.ReaderException
 import com.example.model.ViewerCategory
 import com.example.services.audio.AudioPlayerController
 import com.example.services.dictionary.DictionaryDefinition
+import com.example.services.permissions.AppPermissions
 import com.example.services.sync.BrowserBridge
 import com.example.ui.companion.CompanionOverlay
 import com.example.ui.companion.CompanionTab
 import com.example.ui.components.ShelfLinkQuery
+import com.example.ui.components.StorageWalkerFullScreen
+import com.example.ui.components.StorageWalkerMode
 import com.example.ui.library.LibraryActivity
 import com.example.ui.reader.viewers.ActiveViewerHost
 import com.example.ui.reader.viewers.AudioViewerHost
@@ -112,30 +117,15 @@ class ReaderActivity : FragmentActivity() {
     private var sessionStartMs: Long = System.currentTimeMillis()
     private var pagesTurnedInSession: Int = 0
 
-    private val createEpubLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/epub+zip")
-    ) { destUri ->
-        val tmp = reflowTempEpubFile
-        if (destUri != null && tmp != null) {
-            lifecycleScope.launch {
-                withContext(Dispatchers.IO) {
-                    PdfToEpubConverter.copyEpubToUri(this@ReaderActivity, tmp, destUri)
-                    PdfToEpubConverter.deleteTempEpub(tmp, app.database.folderWatcherDao())
-                }
-                reflowTempEpubFile = null
-                finishAfterReflowDecision()
-            }
-        }
-    }
+    private val requestNotificationsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
-    private val importDictLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            lifecycleScope.launch {
-                val name = com.example.model.FormatSniffer.resolveDisplayName(contentResolver, uri) ?: "dict.ifo"
-                app.dictionaryEngine.importDictionaryUri(uri, name)
-            }
+    private fun ensurePostNotificationsRequested() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !AppPermissions.hasPostNotificationsPermission(this)
+        ) {
+            requestNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -182,9 +172,12 @@ class ReaderActivity : FragmentActivity() {
             var dictResultsPopup by remember { mutableStateOf<List<DictionaryDefinition>?>(null) }
             var dictContextMenuTarget by remember { mutableStateOf<DictionaryDefinition?>(null) }
             var inAppNotice by remember { mutableStateOf<String?>(null) }
+            var readerWalkerMode by remember { mutableStateOf<StorageWalkerMode?>(null) }
+            var readerWalkerPurpose by remember { mutableStateOf("") } // "dict" or "save_reflow"
 
-            BackHandler(enabled = showTocOverlay || showCompanionOverlay || showSettingsSheet || dictResultsPopup != null) {
+            BackHandler(enabled = readerWalkerMode != null || showTocOverlay || showCompanionOverlay || showSettingsSheet || dictResultsPopup != null) {
                 when {
+                    readerWalkerMode != null -> readerWalkerMode = null
                     dictResultsPopup != null -> dictResultsPopup = null
                     showSettingsSheet -> showSettingsSheet = false
                     showTocOverlay -> showTocOverlay = false
@@ -192,7 +185,7 @@ class ReaderActivity : FragmentActivity() {
                 }
             }
 
-            BackHandler(enabled = !showTocOverlay && !showCompanionOverlay && !showSettingsSheet && reflowTempEpubFile != null) {
+            BackHandler(enabled = readerWalkerMode == null && !showTocOverlay && !showCompanionOverlay && !showSettingsSheet && reflowTempEpubFile != null) {
                 showSaveReflowPromptFlow.value = true
             }
 
@@ -250,6 +243,8 @@ class ReaderActivity : FragmentActivity() {
                                         host = active,
                                         comicSettings = comicSettings,
                                         rflBgThemeHex = rflSettings.primaryBgColorHex(),
+                                        tapToTurnPages = toolbarSettings.tapToTurnPages,
+                                        swipeToTurnPages = toolbarSettings.swipeToTurnPages,
                                         onTapLeft = onPrev,
                                         onTapCenter = onToggleToolbars,
                                         onTapRight = onNext
@@ -258,6 +253,8 @@ class ReaderActivity : FragmentActivity() {
                                         host = active,
                                         rflSettings = rflSettings,
                                         securitySettings = securitySettings,
+                                        tapToTurnPages = toolbarSettings.tapToTurnPages,
+                                        swipeToTurnPages = toolbarSettings.swipeToTurnPages,
                                         onTapLeft = onPrev,
                                         onTapCenter = onToggleToolbars,
                                         onTapRight = onNext,
@@ -275,6 +272,8 @@ class ReaderActivity : FragmentActivity() {
                                         djvuSettings = djvuSettings,
                                         xpsSettings = xpsSettings,
                                         svgSettings = svgSettings,
+                                        tapToTurnPages = toolbarSettings.tapToTurnPages,
+                                        swipeToTurnPages = toolbarSettings.swipeToTurnPages,
                                         onTapLeft = onPrev,
                                         onTapCenter = onToggleToolbars,
                                         onTapRight = onNext
@@ -447,6 +446,7 @@ class ReaderActivity : FragmentActivity() {
                                                             ?: (active as? ReflowableViewerHost)?.currentHtml?.value
                                                                 ?.replace(Regex("<[^>]+>"), " ")
                                                             ?: meta.title
+                                                        ensurePostNotificationsRequested()
                                                         AudioPlayerController.startTts(
                                                             this@ReaderActivity,
                                                             meta.title,
@@ -494,7 +494,10 @@ class ReaderActivity : FragmentActivity() {
                                                     showSettingsSheet = false
                                                     triggerPdfReflow()
                                                 },
-                                                onImportDictionary = { importDictLauncher.launch(arrayOf("*/*")) },
+                                                onImportDictionary = {
+                                                    readerWalkerPurpose = "dict"
+                                                    readerWalkerMode = StorageWalkerMode.PICK_ANY_FILE
+                                                },
                                                 onDismiss = { showSettingsSheet = false }
                                             )
                                         }
@@ -655,13 +658,52 @@ class ReaderActivity : FragmentActivity() {
                                     ) { Text("Discard Temp") }
                                     Button(
                                         onClick = {
-                                            val name = (currentBookFlow.value?.title ?: "reflowed") + ".epub"
-                                            createEpubLauncher.launch(name)
+                                            readerWalkerPurpose = "save_reflow"
+                                            readerWalkerMode = StorageWalkerMode.PICK_EXPORT_FOLDER
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) { Text("Save EPUB") }
                                 }
                             }
+                        }
+
+                        // Custom Storage Walker for Dictionary import & Reflowed EPUB export
+                        readerWalkerMode?.let { mode ->
+                            StorageWalkerFullScreen(
+                                mode = mode,
+                                title = if (readerWalkerPurpose == "dict") "Import Dictionary File" else "Save Reflowed EPUB",
+                                onFilePicked = { uri ->
+                                    if (readerWalkerPurpose == "dict") {
+                                        lifecycleScope.launch {
+                                            val name = com.example.model.FormatSniffer.resolveDisplayName(contentResolver, uri) ?: "dict.ifo"
+                                            app.dictionaryEngine.importDictionaryUri(uri, name)
+                                            inAppNotice = "Imported dictionary: $name"
+                                        }
+                                    }
+                                    readerWalkerMode = null
+                                },
+                                onFolderPicked = { folderUri ->
+                                    if (readerWalkerPurpose == "save_reflow") {
+                                        val tmp = reflowTempEpubFile
+                                        val dirPath = folderUri.path
+                                        if (tmp != null && dirPath != null) {
+                                            val name = (currentBookFlow.value?.title ?: "reflowed") + ".epub"
+                                            val destFile = File(dirPath, name.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
+                                            lifecycleScope.launch {
+                                                withContext(Dispatchers.IO) {
+                                                    PdfToEpubConverter.copyEpubToUri(this@ReaderActivity, tmp, Uri.fromFile(destFile))
+                                                    PdfToEpubConverter.deleteTempEpub(tmp, app.database.folderWatcherDao())
+                                                }
+                                                reflowTempEpubFile = null
+                                                inAppNotice = "Saved ${destFile.name}"
+                                                finishAfterReflowDecision()
+                                            }
+                                        }
+                                    }
+                                    readerWalkerMode = null
+                                },
+                                onDismiss = { readerWalkerMode = null }
+                            )
                         }
 
                         // Soft in-app notice pill (zero Toasts!)
@@ -745,6 +787,9 @@ class ReaderActivity : FragmentActivity() {
 
                 withContext(Dispatchers.IO) {
                     host.open(uri, savedLocator)
+                }
+                if (host is AudioViewerHost) {
+                    ensurePostNotificationsRequested()
                 }
                 activeHostFlow.value = host
                 loadingFlow.value = false
@@ -910,7 +955,7 @@ class ReaderActivity : FragmentActivity() {
 
     private fun copyToClipboard(text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Folio", text))
+        cm.setPrimaryClip(ClipData.newPlainText("Krazy Reader", text))
     }
 
     override fun onPause() {

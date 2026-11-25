@@ -223,10 +223,10 @@ class DictionaryEngine(private val context: Context) {
             "compendium" to "noun: A collection of concise but detailed information about a particular subject."
         )
         seed.forEach { (w, d) ->
-            addEntry(w, DictionaryDefinition(w, d, "Folio Concise Lexicon (StarDict)", DictionaryFormat.STARDICT))
+            addEntry(w, DictionaryDefinition(w, d, "Krazy Reader Concise Lexicon (StarDict)", DictionaryFormat.STARDICT))
         }
         registerInfo(
-            LoadedDictionaryInfo("builtin_stardict", "Folio Concise Lexicon", DictionaryFormat.STARDICT, seed.size)
+            LoadedDictionaryInfo("builtin_stardict", "Krazy Reader Concise Lexicon", DictionaryFormat.STARDICT, seed.size)
         )
     }
 }

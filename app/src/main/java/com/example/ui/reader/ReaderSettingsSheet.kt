@@ -2,14 +2,16 @@ package com.example.ui.reader
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,9 +58,11 @@ import com.example.model.ComicLayoutMode
 import com.example.model.ComicSettings
 import com.example.model.DjvuSettings
 import com.example.model.PageDirection
+import com.example.model.PageTurnAnimation
 import com.example.model.PdfSettings
 import com.example.model.RflBackgroundType
 import com.example.model.RflDisplayMode
+import com.example.model.RflFontFace
 import com.example.model.RflSettings
 import com.example.model.SecuritySettings
 import com.example.model.SettingValue
@@ -113,13 +117,18 @@ fun ReaderSettingsSheet(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 560.dp)
+            .fillMaxHeight(0.66f) // Identical fixed height across all tabs regardless of contents
             .testTag("reader_settings_sheet"),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         tonalElevation = 10.dp,
         color = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight()
+                .navigationBarsPadding()
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -154,6 +163,7 @@ fun ReaderSettingsSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f)
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -161,9 +171,16 @@ fun ReaderSettingsSheet(
                 when (currentTab) {
                     SettingsFragmentTab.RFL -> RflSettingsFragment(
                         rfl = rflSettings,
+                        toolbar = toolbarSettings,
                         onUpdate = { transform ->
                             scope.launch {
                                 settingsRepo.updateRflSettings(transform)
+                                onSettingsApplied()
+                            }
+                        },
+                        onUpdateToolbar = { t ->
+                            scope.launch {
+                                settingsRepo.updateToolbarSettings(t)
                                 onSettingsApplied()
                             }
                         }
@@ -174,15 +191,19 @@ fun ReaderSettingsSheet(
                         djvu = djvuSettings,
                         xps = xpsSettings,
                         svg = svgSettings,
+                        toolbar = toolbarSettings,
                         onUpdatePdf = { t -> scope.launch { settingsRepo.updatePdfSettings(t); onSettingsApplied() } },
                         onUpdateDjvu = { t -> scope.launch { settingsRepo.updateDjvuSettings(t); onSettingsApplied() } },
                         onUpdateXps = { t -> scope.launch { settingsRepo.updateXpsSettings(t); onSettingsApplied() } },
                         onUpdateSvg = { t -> scope.launch { settingsRepo.updateSvgSettings(t); onSettingsApplied() } },
+                        onUpdateToolbar = { t -> scope.launch { settingsRepo.updateToolbarSettings(t); onSettingsApplied() } },
                         onTriggerPdfReflow = onTriggerPdfReflow
                     )
                     SettingsFragmentTab.COMIC -> ComicSettingsFragment(
                         comic = comicSettings,
-                        onUpdate = { t -> scope.launch { settingsRepo.updateComicSettings(t); onSettingsApplied() } }
+                        toolbar = toolbarSettings,
+                        onUpdate = { t -> scope.launch { settingsRepo.updateComicSettings(t); onSettingsApplied() } },
+                        onUpdateToolbar = { t -> scope.launch { settingsRepo.updateToolbarSettings(t); onSettingsApplied() } }
                     )
                     SettingsFragmentTab.AUDIO -> AudioSettingsFragment(
                         audio = audioSettings,
@@ -206,9 +227,33 @@ fun ReaderSettingsSheet(
 @Composable
 private fun RflSettingsFragment(
     rfl: RflSettings,
-    onUpdate: ((RflSettings) -> RflSettings) -> Unit
+    toolbar: ToolbarSettings,
+    onUpdate: ((RflSettings) -> RflSettings) -> Unit,
+    onUpdateToolbar: ((ToolbarSettings) -> ToolbarSettings) -> Unit
 ) {
-    Text("Typography (em) — Per-Item Book vs User", style = MaterialTheme.typography.titleMedium)
+    Text("Page Turn Controls (Independent)", style = MaterialTheme.typography.titleMedium)
+    PageTurnControlToggles(toolbar = toolbar, onUpdateToolbar = onUpdateToolbar)
+
+    HorizontalDivider()
+    Text("Typography & Animation — Per-Item Book vs User", style = MaterialTheme.typography.titleMedium)
+
+    RflPerItemChipRow(
+        label = "Font Face: ${rfl.fontFace.effective().label}",
+        setting = rfl.fontFace,
+        options = RflFontFace.entries,
+        optionLabel = { it.label },
+        onToggleBookValue = { useBook -> onUpdate { it.copy(fontFace = it.fontFace.copy(useBookValue = useBook)) } },
+        onSelectOption = { f -> onUpdate { it.copy(fontFace = it.fontFace.copy(userValue = f)) } }
+    )
+
+    RflPerItemChipRow(
+        label = "Page Turn Animation: ${rfl.pageTurnAnimation.effective().label}",
+        setting = rfl.pageTurnAnimation,
+        options = PageTurnAnimation.entries,
+        optionLabel = { it.label },
+        onToggleBookValue = { useBook -> onUpdate { it.copy(pageTurnAnimation = it.pageTurnAnimation.copy(useBookValue = useBook)) } },
+        onSelectOption = { anim -> onUpdate { it.copy(pageTurnAnimation = it.pageTurnAnimation.copy(userValue = anim)) } }
+    )
 
     RflPerItemSliderRow(
         label = "Font Size",
@@ -244,8 +289,9 @@ private fun RflSettingsFragment(
     )
 
     HorizontalDivider()
+    Text("Page Margins (rem) — Per-Item Book vs User", style = MaterialTheme.typography.titleMedium)
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Text("Sync Opposite Margins (rem)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        Text("Sync Opposite Margins", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         Switch(
             checked = rfl.syncOppositeMargins,
             onCheckedChange = { sync -> onUpdate { it.copy(syncOppositeMargins = sync) } },
@@ -259,7 +305,14 @@ private fun RflSettingsFragment(
             unit = "rem",
             setting = rfl.marginTopRem,
             range = 0.25f..4.0f,
-            onToggleBookValue = { useBook -> onUpdate { it.copy(marginTopRem = it.marginTopRem.copy(useBookValue = useBook)) } },
+            onToggleBookValue = { useBook ->
+                onUpdate {
+                    it.copy(
+                        marginTopRem = it.marginTopRem.copy(useBookValue = useBook),
+                        marginBottomRem = it.marginBottomRem.copy(useBookValue = useBook)
+                    )
+                }
+            },
             onValueChange = { v ->
                 onUpdate {
                     it.copy(
@@ -274,7 +327,14 @@ private fun RflSettingsFragment(
             unit = "rem",
             setting = rfl.marginLeftRem,
             range = 0.25f..4.0f,
-            onToggleBookValue = { useBook -> onUpdate { it.copy(marginLeftRem = it.marginLeftRem.copy(useBookValue = useBook)) } },
+            onToggleBookValue = { useBook ->
+                onUpdate {
+                    it.copy(
+                        marginLeftRem = it.marginLeftRem.copy(useBookValue = useBook),
+                        marginRightRem = it.marginRightRem.copy(useBookValue = useBook)
+                    )
+                }
+            },
             onValueChange = { v ->
                 onUpdate {
                     it.copy(
@@ -340,7 +400,10 @@ private fun RflSettingsFragment(
         valueRange = 64f..1024f
     )
 
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         listOf(
             RflBackgroundType.TEXTURE_PARCHMENT to "Parchment",
             RflBackgroundType.TEXTURE_PAPER to "Paper",
@@ -358,7 +421,54 @@ private fun RflSettingsFragment(
 }
 
 /**
- * Per-item Book vs User switcher: when Book value is chosen, the item dims (0.42 alpha)
+ * Per-item Book vs User switcher for discrete enum choices (Font Face, Page Turn Animation):
+ * when Book value is chosen, the selector dims (0.45 alpha) and becomes unmodifiable.
+ */
+@Composable
+private fun <T> RflPerItemChipRow(
+    label: String,
+    setting: SettingValue<T>,
+    options: List<T>,
+    optionLabel: (T) -> String,
+    onToggleBookValue: (Boolean) -> Unit,
+    onSelectOption: (T) -> Unit
+) {
+    val isBook = setting.useBookValue
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (isBook) 0.45f else 1f)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Text(if (isBook) "Book" else "User", style = MaterialTheme.typography.labelSmall)
+            Spacer(Modifier.width(6.dp))
+            Switch(
+                checked = isBook,
+                onCheckedChange = onToggleBookValue,
+                modifier = Modifier.testTag("book_user_switch_${label.substringBefore(':').lowercase().replace(" ", "_")}")
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            options.forEach { opt ->
+                FilterChip(
+                    selected = setting.effective() == opt,
+                    enabled = !isBook,
+                    onClick = { onSelectOption(opt) },
+                    label = { Text(optionLabel(opt)) }
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Per-item Book vs User switcher: when Book value is chosen, the item dims (0.45 alpha)
  * and becomes unmodifiable/non-interactive.
  */
 @Composable
@@ -406,10 +516,12 @@ private fun FxlSettingsFragment(
     djvu: DjvuSettings,
     xps: XpsSettings,
     svg: SvgSettings,
+    toolbar: ToolbarSettings,
     onUpdatePdf: ((PdfSettings) -> PdfSettings) -> Unit,
     onUpdateDjvu: ((DjvuSettings) -> DjvuSettings) -> Unit,
     onUpdateXps: ((XpsSettings) -> XpsSettings) -> Unit,
     onUpdateSvg: ((SvgSettings) -> SvgSettings) -> Unit,
+    onUpdateToolbar: ((ToolbarSettings) -> ToolbarSettings) -> Unit,
     onTriggerPdfReflow: () -> Unit
 ) {
     var selectedSub by remember(activeFormat) {
@@ -422,6 +534,10 @@ private fun FxlSettingsFragment(
             }
         )
     }
+
+    Text("Page Turn Controls (Independent)", style = MaterialTheme.typography.titleMedium)
+    PageTurnControlToggles(toolbar = toolbar, onUpdateToolbar = onUpdateToolbar)
+    HorizontalDivider()
 
     Text("Independent FXL Settings Classes", style = MaterialTheme.typography.titleMedium)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -484,8 +600,13 @@ private fun FxlSettingsFragment(
 @Composable
 private fun ComicSettingsFragment(
     comic: ComicSettings,
-    onUpdate: ((ComicSettings) -> ComicSettings) -> Unit
+    toolbar: ToolbarSettings,
+    onUpdate: ((ComicSettings) -> ComicSettings) -> Unit,
+    onUpdateToolbar: ((ToolbarSettings) -> ToolbarSettings) -> Unit
 ) {
+    Text("Page Turn Controls (Independent)", style = MaterialTheme.typography.titleMedium)
+    PageTurnControlToggles(toolbar = toolbar, onUpdateToolbar = onUpdateToolbar)
+    HorizontalDivider()
     Text("Comic Layout & Color Mode", style = MaterialTheme.typography.titleMedium)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         ComicLayoutMode.entries.forEach { mode ->
@@ -553,6 +674,10 @@ private fun ToolbarAppearanceFragment(
     toolbar: ToolbarSettings,
     onUpdate: ((ToolbarSettings) -> ToolbarSettings) -> Unit
 ) {
+    Text("Page Turn Controls (Independent)", style = MaterialTheme.typography.titleMedium)
+    PageTurnControlToggles(toolbar = toolbar, onUpdateToolbar = onUpdate)
+    HorizontalDivider()
+
     Text("Toolbar Sizing & Visibility", style = MaterialTheme.typography.titleMedium)
     Text("Icon Size: ${toolbar.iconSizeDp} dp")
     Slider(
@@ -709,12 +834,40 @@ private fun SecuritySettingsFragment(
 }
 
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun PageTurnControlToggles(
+    toolbar: ToolbarSettings,
+    onUpdateToolbar: ((ToolbarSettings) -> ToolbarSettings) -> Unit
+) {
+    ToggleRow(
+        label = "Tap Edges to Turn Pages",
+        checked = toolbar.tapToTurnPages,
+        testTag = "toggle_tap_to_turn",
+        onCheckedChange = { v -> onUpdateToolbar { it.copy(tapToTurnPages = v) } }
+    )
+    ToggleRow(
+        label = "Swipe to Turn Pages",
+        checked = toolbar.swipeToTurnPages,
+        testTag = "toggle_swipe_to_turn",
+        onCheckedChange = { v -> onUpdateToolbar { it.copy(swipeToTurnPages = v) } }
+    )
+}
+
+@Composable
+private fun ToggleRow(
+    label: String,
+    checked: Boolean,
+    testTag: String? = null,
+    onCheckedChange: (Boolean) -> Unit
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier
+        )
     }
 }

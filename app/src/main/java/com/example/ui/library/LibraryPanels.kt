@@ -1,18 +1,23 @@
 package com.example.ui.library
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,8 +26,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Refresh
@@ -33,6 +40,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -104,96 +112,176 @@ fun MissingFilesLibraryPanel(
 }
 
 /**
- * Folder Watcher & Storage Manager view:
- * - List of watched folders
+ * Full-screen Folder Watcher & Storage Manager view (not a pop-up):
+ * - Full list of mounted/watched folders with bin icon to remove
  * - Horizontal `format: count` row of supported formats and book counts
  */
 @Composable
-fun FolderWatcherPanel(
+fun FolderWatcherFullScreenView(
     watchedFolders: List<WatchedFolderEntity>,
     formatCounts: List<FormatCountTuple>,
     isScanning: Boolean,
     onAddFolder: () -> Unit,
+    onRemoveFolder: (WatchedFolderEntity) -> Unit,
     onScanAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    InAppModalShell(title = "Folder Watcher & Storage", onDismiss = onDismiss) {
-        Text("Formats in Library (format: count)", style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(6.dp))
-        Row(
+    BackHandler { onDismiss() }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("folders_fullscreen_view"),
+        color = MaterialTheme.colorScheme.background
+    ) {
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .testTag("format_counts_row"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
         ) {
-            if (formatCounts.isEmpty()) {
-                Text("No books indexed yet", style = MaterialTheme.typography.bodySmall)
-            } else {
-                formatCounts.forEach { tuple ->
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.secondaryContainer
-                    ) {
-                        Text(
-                            "${tuple.format}: ${tuple.count}",
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onDismiss, modifier = Modifier.testTag("folders_back_button")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Library")
                 }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider()
-        Spacer(Modifier.height(10.dp))
-
-        Text("Watched SAF Directories (${watchedFolders.size})", style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(6.dp))
-        LazyColumn(modifier = Modifier.heightIn(max = 200.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (watchedFolders.isEmpty()) {
-                item {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "Add a folder to watch and index books automatically in the background.",
-                        style = MaterialTheme.typography.bodySmall,
+                        "Mounted Folders & Storage",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "${watchedFolders.size} mounted directories",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-            } else {
-                items(watchedFolders, key = { it.uriString }) { folder ->
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null)
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(folder.displayName, style = MaterialTheme.typography.titleSmall)
-                                Text("${folder.bookCount} books", style = MaterialTheme.typography.labelSmall)
+            }
+
+            HorizontalDivider()
+
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Text("Formats in Library (format: count)", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("format_counts_row"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (formatCounts.isEmpty()) {
+                        Text("No books indexed yet", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        formatCounts.forEach { tuple ->
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    "${tuple.format}: ${tuple.count}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
                             }
                         }
                     }
                 }
             }
-        }
 
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onAddFolder, modifier = Modifier.weight(1f).testTag("add_watch_folder_button")) {
-                Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Add Folder")
-            }
-            OutlinedButton(
-                enabled = !isScanning && watchedFolders.isNotEmpty(),
-                onClick = onScanAll,
-                modifier = Modifier.weight(1f)
+            HorizontalDivider()
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(if (isScanning) "Scanning..." else "Rescan All")
+                if (watchedFolders.isEmpty()) {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("No Mounted Folders Yet", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Mount a directory from device storage (0) or SD card to watch and index books automatically.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(watchedFolders, key = { it.uriString }) { folder ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(folder.displayName, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        "${folder.bookCount} books • ${folder.uriString.removePrefix("file://")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onRemoveFolder(folder) },
+                                    modifier = Modifier.testTag("folder_screen_remove_${folder.uriString.hashCode()}")
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Remove ${folder.displayName}",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(tonalElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onAddFolder,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("add_watch_folder_button")
+                    ) {
+                        Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Mount Folder")
+                    }
+                    OutlinedButton(
+                        enabled = !isScanning && watchedFolders.isNotEmpty(),
+                        onClick = onScanAll,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (isScanning) "Scanning..." else "Rescan All")
+                    }
+                }
             }
         }
     }

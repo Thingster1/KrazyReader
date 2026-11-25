@@ -68,6 +68,9 @@ interface BookDao {
     @Query("DELETE FROM books WHERE id = :bookId")
     suspend fun deleteBookById(bookId: Long)
 
+    @Query("DELETE FROM books WHERE parentFolderUri = :folderUri")
+    suspend fun deleteBooksByFolder(folderUri: String)
+
     @Query("DELETE FROM books WHERE isMissing = 1")
     suspend fun deleteAllMissingBooks()
 }

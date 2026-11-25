@@ -1,18 +1,25 @@
 package com.example
 
+import android.Manifest
 import androidx.compose.ui.graphics.Color
 import com.example.data.db.BookEntity
+import com.example.data.scanner.StorageVolumeEnumerator
 import com.example.engine.common.NaturalOrderComparator
 import com.example.engine.reflowable.ContrastAndTexture
 import com.example.engine.reflowable.HtmlSplitter
 import com.example.model.BookFormat
 import com.example.model.FormatSniffer
+import com.example.model.PageTurnAnimation
+import com.example.model.RflFontFace
 import com.example.model.RflSettings
 import com.example.model.SettingValue
 import com.example.model.ToolbarSettings
+import com.example.services.permissions.AppPermissions
 import com.example.services.security.SecurityManager
 import com.example.services.sync.CloudSyncManager
 import com.example.ui.reader.viewers.ConditionalCutPaste
+import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -119,5 +126,104 @@ class FolioCoreSpecTest {
         assertEquals(80000, hashed.memoryKiB)
         assertTrue(SecurityManager.verifyPasswordArgon2id(pass.copyOf(), hashed.hashBase64, hashed.saltBase64, hashed.memoryKiB))
         assertFalse(SecurityManager.verifyPasswordArgon2id("wrong".toCharArray(), hashed.hashBase64, hashed.saltBase64, hashed.memoryKiB))
+    }
+
+    @Test
+    fun `storage volume enumerator excludes symlink aliases deduplicates and orders 0 before sd cards`() {
+        assertTrue(StorageVolumeEnumerator.isExcludedAliasPath("/storage/self"))
+        assertTrue(StorageVolumeEnumerator.isExcludedAliasPath("/storage/self/primary"))
+        assertTrue(StorageVolumeEnumerator.isExcludedAliasPath("/storage/emulated"))
+        assertTrue(StorageVolumeEnumerator.isExcludedAliasPath("/storage/emulated/legacy"))
+        assertTrue(StorageVolumeEnumerator.isExcludedAliasPath("/sdcard"))
+        assertFalse(StorageVolumeEnumerator.isExcludedAliasPath("/storage/emulated/0"))
+        assertFalse(StorageVolumeEnumerator.isExcludedAliasPath("/storage/9C33-6BBD"))
+
+        val sandbox = Files.createTempDirectory("krazy_vol_test").toFile()
+        try {
+            val primaryZero = File(sandbox, "emulated/0").apply { mkdirs() }
+            val sdCard = File(sandbox, "9C33-6BBD").apply { mkdirs() }
+            val selfAlias = File(sandbox, "self/primary").apply { mkdirs() }
+            val duplicatePrimary = File(primaryZero, ".")
+
+            val ordered = StorageVolumeEnumerator.filterAndOrderVolumes(
+                listOf(
+                    StorageVolumeEnumerator.CandidateVolume(sdCard, isPrimary = false, isRemovable = true, description = "SD"),
+                    StorageVolumeEnumerator.CandidateVolume(selfAlias, isPrimary = false, isRemovable = false),
+                    StorageVolumeEnumerator.CandidateVolume(File("/storage/self"), isPrimary = false, isRemovable = false),
+                    StorageVolumeEnumerator.CandidateVolume(File("/sdcard"), isPrimary = false, isRemovable = false),
+                    StorageVolumeEnumerator.CandidateVolume(duplicatePrimary, isPrimary = false, isRemovable = false),
+                    StorageVolumeEnumerator.CandidateVolume(primaryZero, isPrimary = true, isRemovable = false)
+                )
+            )
+            assertEquals(2, ordered.size)
+            assertEquals("0", ordered[0].label)
+            assertTrue(ordered[0].isPrimary)
+            assertEquals("9C33-6BBD", ordered[1].label)
+            assertTrue(ordered[1].isRemovable)
+        } finally {
+            sandbox.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `rfl fontFace and pageTurnAnimation support independent book or user switch`() {
+        val defaults = RflSettings()
+        assertEquals(RflFontFace.LITERATA, defaults.fontFace.effective())
+        assertEquals(PageTurnAnimation.SLIDE, defaults.pageTurnAnimation.effective())
+
+        val usingBook = defaults.copy(
+            fontFace = defaults.fontFace.copy(useBookValue = true),
+            pageTurnAnimation = defaults.pageTurnAnimation.copy(useBookValue = true)
+        )
+        assertEquals(RflFontFace.BOOK_DEFAULT, usingBook.fontFace.effective())
+        assertEquals(PageTurnAnimation.NONE, usingBook.pageTurnAnimation.effective())
+    }
+
+    @Test
+    fun `toolbar settings keep tap and swipe page turn toggles independent`() {
+        val tapOnly = ToolbarSettings(tapToTurnPages = true, swipeToTurnPages = false)
+        assertTrue(tapOnly.tapToTurnPages)
+        assertFalse(tapOnly.swipeToTurnPages)
+
+        val swipeOnly = ToolbarSettings(tapToTurnPages = false, swipeToTurnPages = true)
+        assertFalse(swipeOnly.tapToTurnPages)
+        assertTrue(swipeOnly.swipeToTurnPages)
+
+        val neither = ToolbarSettings(tapToTurnPages = false, swipeToTurnPages = false)
+        assertFalse(neither.tapToTurnPages)
+        assertFalse(neither.swipeToTurnPages)
+    }
+
+    @Test
+    fun `runtime permissions helper requests notifications on api 33 plus and legacy storage below api 30`() {
+        val api34Needed = AppPermissions.requiredRuntimePermissionsForSdk(
+            sdkInt = 34,
+            postNotificationsGranted = false,
+            readStorageGranted = false,
+            writeStorageGranted = false
+        )
+        assertEquals(listOf(Manifest.permission.POST_NOTIFICATIONS), api34Needed)
+
+        val api31Needed = AppPermissions.requiredRuntimePermissionsForSdk(
+            sdkInt = 31,
+            postNotificationsGranted = false,
+            readStorageGranted = false,
+            writeStorageGranted = false
+        )
+        assertTrue(api31Needed.isEmpty())
+
+        val api29Needed = AppPermissions.requiredRuntimePermissionsForSdk(
+            sdkInt = 29,
+            postNotificationsGranted = false,
+            readStorageGranted = false,
+            writeStorageGranted = false
+        )
+        assertEquals(
+            listOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ),
+            api29Needed
+        )
     }
 }

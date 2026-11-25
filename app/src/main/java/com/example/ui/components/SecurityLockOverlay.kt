@@ -81,7 +81,7 @@ fun SecurityLockOverlay(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(44.dp)
                 )
-                Text("Unlock Folio", style = MaterialTheme.typography.headlineSmall)
+                Text("Unlock Krazy Reader", style = MaterialTheme.typography.headlineSmall)
                 Text(
                     "Protected with Argon2id (80 MiB) & Android Keystore",
                     style = MaterialTheme.typography.bodySmall,

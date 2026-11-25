@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Folio"
+rootProject.name = "Krazy Reader"
 
 include(":app")

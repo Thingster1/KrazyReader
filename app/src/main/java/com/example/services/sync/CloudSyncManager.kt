@@ -145,9 +145,9 @@ object CloudSyncManager {
             }
 
             val targetUrl = when (provider) {
-                CloudProvider.CUSTOM_SERVER -> endpointOrFolder.trimEnd('/') + "/folio_sync.json"
+                CloudProvider.CUSTOM_SERVER -> endpointOrFolder.trimEnd('/') + "/krazy_reader_sync.json"
                 CloudProvider.GOOGLE_DRIVE -> "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
-                CloudProvider.ONEDRIVE -> "https://graph.microsoft.com/v1.0/me/drive/root:/Folio/folio_sync.json:/content"
+                CloudProvider.ONEDRIVE -> "https://graph.microsoft.com/v1.0/me/drive/root:/KrazyReader/krazy_reader_sync.json:/content"
             }
 
             val req = Request.Builder()
@@ -176,7 +176,7 @@ object CloudSyncManager {
             """        { ["chapter"] = "${bm.chapterTitle}", ["text"] = "$safeExcerpt", ["notes"] = "$safeNote" }"""
         }
         return """
-            -- KOReader metadata sidecar exported by Folio
+            -- KOReader metadata sidecar exported by Krazy Reader
             return {
                 ["percent_finished"] = ${book.progressFraction},
                 ["last_xpointer"] = "${loc.cfi.ifBlank { "chapter:${loc.chapterIndex}:page:${loc.pageIndex}" }}",

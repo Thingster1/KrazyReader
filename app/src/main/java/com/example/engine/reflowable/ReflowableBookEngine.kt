@@ -8,11 +8,13 @@ import android.webkit.WebResourceResponse
 import androidx.webkit.WebViewAssetLoader
 import com.example.engine.common.BoundedStreams
 import com.example.engine.common.SeekableFdChannel
+import com.example.R
 import com.example.model.BookFormat
 import com.example.model.BookMetadata
 import com.example.model.Locator
 import com.example.model.ReaderException
 import com.example.model.RflDisplayMode
+import com.example.model.RflFontFace
 import com.example.model.RflSettings
 import com.example.model.TocEntry
 import kotlinx.coroutines.CoroutineScope
@@ -340,8 +342,24 @@ class ReflowableBookEngine(
         val mLeft = settings.marginLeftRem.effective()
         val mRight = if (settings.syncOppositeMargins) mLeft else settings.marginRightRem.effective()
 
+        val fontFace = settings.fontFace.effective()
+        val fontFaceCss = if (fontFace.assetFontName != null) {
+            """
+            @font-face {
+                font-family: '${fontFace.cssFamily.substringBetween("'", "'")}';
+                src: url('https://appassets.androidplatform.net/book/krazy-fonts/${fontFace.assetFontName}') format('truetype');
+                font-weight: normal;
+                font-style: normal;
+            }
+            """.trimIndent()
+        } else ""
+        val fontFamilyRule = if (fontFace != RflFontFace.BOOK_DEFAULT) {
+            "font-family: ${fontFace.cssFamily} !important;"
+        } else ""
+
         val rfxlStyle = if (isRfxl) {
             """
+            $fontFaceCss
             html, body {
                 margin: 0 !important;
                 padding: 0 !important;
@@ -351,6 +369,7 @@ class ReflowableBookEngine(
                 background: transparent !important;
                 background-color: transparent !important;
                 color: $textHexCss !important;
+                $fontFamilyRule
             }
             """.trimIndent()
         } else {
@@ -360,11 +379,16 @@ class ReflowableBookEngine(
             val pageBreakCss = if (settings.displayMode == RflDisplayMode.SCROLL && settings.scrollPageBreaks) {
                 "background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(100vh - 2px), rgba(128,128,128,0.22) calc(100vh - 1px), transparent 100vh);"
             } else ""
+            val bodyFontOverride = if (fontFace != RflFontFace.BOOK_DEFAULT) {
+                "font-family: inherit !important;"
+            } else ""
             """
+            $fontFaceCss
             html, body {
                 background: transparent !important;
                 background-color: transparent !important;
                 color: $textHexCss !important;
+                $fontFamilyRule
                 font-size: ${fontSizeEm}em !important;
                 line-height: ${lineHeightEm}em !important;
                 margin: 0 !important;
@@ -377,6 +401,7 @@ class ReflowableBookEngine(
             body * {
                 background-color: transparent !important;
                 color: inherit !important;
+                $bodyFontOverride
             }
             p {
                 margin-top: 0 !important;
@@ -398,20 +423,23 @@ class ReflowableBookEngine(
         val bridgeScript = """
             <script>
             (function() {
-                document.addEventListener('selectionchange', function() {
+                function notifySel() {
                     var sel = window.getSelection();
                     var text = sel ? sel.toString().trim() : '';
-                    if (window.FolioBridge) {
-                        window.FolioBridge.onSelectionChanged(text);
+                    if (window.KrazyBridge) {
+                        window.KrazyBridge.onSelectionChanged(text);
                     }
-                });
+                }
+                document.addEventListener('selectionchange', notifySel);
+                document.addEventListener('touchend', function() { setTimeout(notifySel, 60); }, { passive: true });
+                document.addEventListener('contextmenu', function() { setTimeout(notifySel, 60); });
                 document.addEventListener('click', function(e) {
                     var target = e.target.closest('a');
                     if (target && target.getAttribute('href')) {
                         var href = target.getAttribute('href');
-                        if (window.FolioBridge) {
+                        if (window.KrazyBridge) {
                             e.preventDefault();
-                            window.FolioBridge.onLinkClicked(href);
+                            window.KrazyBridge.onLinkClicked(href);
                         }
                     }
                 }, true);
@@ -419,7 +447,7 @@ class ReflowableBookEngine(
             </script>
         """.trimIndent()
 
-        doc.head().append("<style id=\"folio-reader-theme\">$rfxlStyle</style>")
+        doc.head().append("<style id=\"krazy-reader-theme\">$rfxlStyle</style>")
         doc.body().append(bridgeScript)
         return doc.outerHtml()
     }
@@ -431,6 +459,21 @@ class ReflowableBookEngine(
     fun createAssetPathHandler(): WebViewAssetLoader.PathHandler {
         return WebViewAssetLoader.PathHandler { path ->
             val clean = path.trimStart('/')
+            if (clean.startsWith("krazy-fonts/")) {
+                val resId = when (clean.removePrefix("krazy-fonts/")) {
+                    "literata.ttf" -> R.font.literata
+                    "plus_jakarta_sans.ttf" -> R.font.plus_jakarta_sans
+                    "jetbrains_mono.ttf" -> R.font.jetbrains_mono
+                    else -> null
+                }
+                if (resId != null) {
+                    val stream = runCatching { context.resources.openRawResource(resId) }.getOrNull()
+                    if (stream != null) {
+                        return@PathHandler WebResourceResponse("font/ttf", "UTF-8", stream)
+                    }
+                }
+            }
+
             val bytes = resourceMap[clean]
                 ?: resourceMap[clean.substringAfterLast('/')]
                 ?: epubZip?.let { zf ->
@@ -444,6 +487,14 @@ class ReflowableBookEngine(
             }
             WebResourceResponse(mime, "UTF-8", ByteArrayInputStream(bytes))
         }
+    }
+
+    private fun String.substringBetween(start: String, end: String): String {
+        val s = indexOf(start)
+        if (s < 0) return this
+        val e = indexOf(end, s + start.length)
+        if (e < 0) return this
+        return substring(s + start.length, e)
     }
 
     @Volatile

@@ -20,11 +20,13 @@ import com.example.services.sync.CloudSyncManager
 import com.example.ui.components.MetadataShelfField
 import com.example.ui.components.ShelfLinkQuery
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,8 +86,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val _isScanning = MutableStateFlow(false)
     val isScanning = _isScanning.asStateFlow()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val customShelfBooks = _activeCustomShelfId.flatMapLatest { shelfId ->
+        if (shelfId == null) allBooks else shelfDao.observeBooksInShelf(shelfId)
+    }
+
     val displayedBooks: StateFlow<List<BookEntity>> = combine(
-        allBooks,
+        customShelfBooks,
         librarySettings,
         _searchQuery,
         _activeShelfLink
@@ -187,8 +194,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             _isScanning.value = true
             val summary = scanner.addAndScanWatchedFolder(treeUri)
             _isScanning.value = false
-            _statusMessage.value = "Scanned folder: +${summary.addedCount} books"
+            _statusMessage.value = "Mounted folder: +${summary.addedCount} books"
             if (summary.missingBooks.isNotEmpty()) _showMissingFilesPopup.value = true
+        }
+    }
+
+    fun removeWatchedFolder(folderUriString: String, displayName: String) {
+        viewModelScope.launch {
+            scanner.removeWatchedFolder(folderUriString)
+            _statusMessage.value = "Removed mounted folder \"$displayName\""
         }
     }
 
