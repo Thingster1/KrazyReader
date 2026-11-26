@@ -7,20 +7,14 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Xml
 import com.example.engine.common.BoundedStreams
-import com.example.engine.common.SeekableFdChannel
+import com.example.engine.common.SevenZipArchives
 import com.example.engine.reflowable.MobiParser
 import com.example.model.BookFormat
-import com.github.junrar.Archive
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
-import org.apache.commons.compress.archivers.sevenz.SevenZFile
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.archivers.zip.ZipFile
 import org.jsoup.Jsoup
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
-import java.io.File
-import java.io.FileInputStream
 import java.util.Locale
 
 data class ExtractedLibraryMetadata(
@@ -79,31 +73,12 @@ object LibraryMetadataExtractor {
     }
 
     private fun extractEpubMetadata(context: Context, uri: Uri, fallbackTitle: String): ExtractedLibraryMetadata {
-        var channel: SeekableFdChannel? = null
-        var spooled: File? = null
-        return try {
-            val zf = if (uri.scheme == "file" && uri.path != null) {
-                ZipFile.builder().setFile(File(uri.path!!)).get()
-            } else {
-                channel = SeekableFdChannel.open(context.contentResolver, uri)
-                if (channel != null) {
-                    ZipFile.builder().setSeekableByteChannel(channel).get()
-                } else {
-                    spooled = BoundedStreams.spoolToTempFileIfNeeded(context.contentResolver, uri, context.cacheDir, "meta_epub_")
-                    ZipFile.builder().setFile(spooled).get()
-                }
-            }
-            zf.use { zip ->
-                val containerEntry = zip.getEntry("META-INF/container.xml") ?: return ExtractedLibraryMetadata(fallbackTitle)
-                val containerBytes = zip.getInputStream(containerEntry).use { BoundedStreams.readBoundedBytes(it, 256 * 1024) }
-                val opfPath = parseContainerOpfPath(containerBytes) ?: return ExtractedLibraryMetadata(fallbackTitle)
-                val opfEntry = zip.getEntry(opfPath) ?: return ExtractedLibraryMetadata(fallbackTitle)
-                val opfBytes = zip.getInputStream(opfEntry).use { BoundedStreams.readBoundedBytes(it, 2 * 1024 * 1024) }
-                parseOpfMetadata(opfBytes, fallbackTitle)
-            }
-        } finally {
-            runCatching { channel?.close() }
-            runCatching { spooled?.delete() }
+        SevenZipArchives.open(context, uri, context.cacheDir, "meta_epub_").use { zip ->
+            val containerBytes = zip.read("META-INF/container.xml", 256 * 1024)
+                ?: return ExtractedLibraryMetadata(fallbackTitle)
+            val opfPath = parseContainerOpfPath(containerBytes) ?: return ExtractedLibraryMetadata(fallbackTitle)
+            val opfBytes = zip.read(opfPath, 2 * 1024 * 1024) ?: return ExtractedLibraryMetadata(fallbackTitle)
+            return parseOpfMetadata(opfBytes, fallbackTitle)
         }
     }
 
@@ -279,110 +254,18 @@ object LibraryMetadataExtractor {
         var imageCount = 0
 
         when (format) {
-            BookFormat.CBZ -> {
-                var channel: SeekableFdChannel? = null
-                var spooled: File? = null
-                try {
-                    val zf = if (uri.scheme == "file" && uri.path != null) {
-                        ZipFile.builder().setFile(File(uri.path!!)).get()
-                    } else {
-                        channel = SeekableFdChannel.open(context.contentResolver, uri)
-                        if (channel != null) ZipFile.builder().setSeekableByteChannel(channel).get()
-                        else {
-                            spooled = BoundedStreams.spoolToTempFileIfNeeded(context.contentResolver, uri, context.cacheDir, "meta_cbz_")
-                            ZipFile.builder().setFile(spooled).get()
-                        }
-                    }
-                    zf.use { zip ->
-                        val entries = zip.entries
-                        while (entries.hasMoreElements()) {
-                            val e = entries.nextElement()
-                            if (e.isDirectory) continue
-                            if (e.name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                zip.getInputStream(e).use { comicInfoBytes = BoundedStreams.readBoundedBytes(it, 512 * 1024) }
-                            } else if (isImageFileName(e.name)) {
-                                imageCount++
-                            }
-                        }
-                    }
-                } finally {
-                    runCatching { channel?.close() }
-                    runCatching { spooled?.delete() }
+            BookFormat.CBZ, BookFormat.CB7, BookFormat.CBR, BookFormat.CBT -> Unit
+            else -> return ExtractedLibraryMetadata(fallbackTitle)
+        }
+        SevenZipArchives.open(context, uri, context.cacheDir, "meta_comic_").use { opened ->
+            for (entry in opened.entries) {
+                if (entry.isDirectory) continue
+                if (entry.path.endsWith("ComicInfo.xml", ignoreCase = true)) {
+                    comicInfoBytes = opened.read(entry, 512 * 1024)
+                } else if (isImageFileName(entry.path)) {
+                    imageCount++
                 }
             }
-            BookFormat.CB7 -> {
-                var channel: SeekableFdChannel? = null
-                var spooled: File? = null
-                try {
-                    val sz = if (uri.scheme == "file" && uri.path != null) {
-                        SevenZFile.builder().setFile(File(uri.path!!)).get()
-                    } else {
-                        channel = SeekableFdChannel.open(context.contentResolver, uri)
-                        if (channel != null) SevenZFile.builder().setSeekableByteChannel(channel).get()
-                        else {
-                            spooled = BoundedStreams.spoolToTempFileIfNeeded(context.contentResolver, uri, context.cacheDir, "meta_cb7_")
-                            SevenZFile.builder().setFile(spooled).get()
-                        }
-                    }
-                    sz.use { seven ->
-                        var e = seven.nextEntry
-                        while (e != null) {
-                            if (!e.isDirectory) {
-                                if (e.name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                    seven.getInputStream(e).use { comicInfoBytes = BoundedStreams.readBoundedBytes(it, 512 * 1024) }
-                                } else if (isImageFileName(e.name)) {
-                                    imageCount++
-                                }
-                            }
-                            e = seven.nextEntry
-                        }
-                    }
-                } finally {
-                    runCatching { channel?.close() }
-                    runCatching { spooled?.delete() }
-                }
-            }
-            BookFormat.CBR -> {
-                var spooled: File? = null
-                try {
-                    val file = if (uri.scheme == "file" && uri.path != null) {
-                        File(uri.path!!)
-                    } else {
-                        spooled = BoundedStreams.spoolToTempFileIfNeeded(context.contentResolver, uri, context.cacheDir, "meta_cbr_")
-                        spooled
-                    }
-                    Archive(file).use { rar ->
-                        for (fh in rar.fileHeaders) {
-                            if (fh.isDirectory) continue
-                            if (fh.fileName.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                rar.getInputStream(fh).use { comicInfoBytes = BoundedStreams.readBoundedBytes(it, 512 * 1024) }
-                            } else if (isImageFileName(fh.fileName)) {
-                                imageCount++
-                            }
-                        }
-                    }
-                } finally {
-                    runCatching { spooled?.delete() }
-                }
-            }
-            BookFormat.CBT -> {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    TarArchiveInputStream(stream).use { tar ->
-                        var e = tar.nextEntry
-                        while (e != null) {
-                            if (!e.isDirectory) {
-                                if (e.name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                    comicInfoBytes = BoundedStreams.readBoundedBytes(tar, 512 * 1024)
-                                } else if (isImageFileName(e.name)) {
-                                    imageCount++
-                                }
-                            }
-                            e = tar.nextEntry
-                        }
-                    }
-                }
-            }
-            else -> Unit
         }
 
         val xmlBytes = comicInfoBytes ?: return ExtractedLibraryMetadata(
@@ -490,27 +373,10 @@ object LibraryMetadataExtractor {
     }
 
     private fun extractDocxMetadata(context: Context, uri: Uri, fallbackTitle: String): ExtractedLibraryMetadata {
-        var channel: SeekableFdChannel? = null
-        var spooled: File? = null
-        return try {
-            val zf = if (uri.scheme == "file" && uri.path != null) {
-                ZipFile.builder().setFile(File(uri.path!!)).get()
-            } else {
-                channel = SeekableFdChannel.open(context.contentResolver, uri)
-                if (channel != null) ZipFile.builder().setSeekableByteChannel(channel).get()
-                else {
-                    spooled = BoundedStreams.spoolToTempFileIfNeeded(context.contentResolver, uri, context.cacheDir, "meta_docx_")
-                    ZipFile.builder().setFile(spooled).get()
-                }
-            }
-            zf.use { zip ->
-                val core = zip.getEntry("docProps/core.xml") ?: return ExtractedLibraryMetadata(fallbackTitle)
-                val bytes = zip.getInputStream(core).use { BoundedStreams.readBoundedBytes(it, 256 * 1024) }
-                parseDublinCoreXml(bytes, fallbackTitle)
-            }
-        } finally {
-            runCatching { channel?.close() }
-            runCatching { spooled?.delete() }
+        SevenZipArchives.open(context, uri, context.cacheDir, "meta_docx_").use { zip ->
+            val bytes = zip.read("docProps/core.xml", 256 * 1024)
+                ?: return ExtractedLibraryMetadata(fallbackTitle)
+            return parseDublinCoreXml(bytes, fallbackTitle)
         }
     }
 
@@ -527,27 +393,9 @@ object LibraryMetadataExtractor {
             }
             return ExtractedLibraryMetadata(fallbackTitle)
         }
-        var channel: SeekableFdChannel? = null
-        var spooled: File? = null
-        return try {
-            val zf = if (uri.scheme == "file" && uri.path != null) {
-                ZipFile.builder().setFile(File(uri.path!!)).get()
-            } else {
-                channel = SeekableFdChannel.open(context.contentResolver, uri)
-                if (channel != null) ZipFile.builder().setSeekableByteChannel(channel).get()
-                else {
-                    spooled = BoundedStreams.spoolToTempFileIfNeeded(context.contentResolver, uri, context.cacheDir, "meta_odt_")
-                    ZipFile.builder().setFile(spooled).get()
-                }
-            }
-            zf.use { zip ->
-                val meta = zip.getEntry("meta.xml") ?: return ExtractedLibraryMetadata(fallbackTitle)
-                val bytes = zip.getInputStream(meta).use { BoundedStreams.readBoundedBytes(it, 256 * 1024) }
-                parseDublinCoreXml(bytes, fallbackTitle)
-            }
-        } finally {
-            runCatching { channel?.close() }
-            runCatching { spooled?.delete() }
+        SevenZipArchives.open(context, uri, context.cacheDir, "meta_odt_").use { zip ->
+            val bytes = zip.read("meta.xml", 256 * 1024) ?: return ExtractedLibraryMetadata(fallbackTitle)
+            return parseDublinCoreXml(bytes, fallbackTitle)
         }
     }
 

@@ -43,9 +43,6 @@ googleid = "1.1.1"
 media3 = "1.5.1"
 biometric = "1.1.0"
 webkit = "1.12.1"
-commonsCompress = "1.27.1"
-xz = "1.10"
-junrar = "7.5.5"
 androidsvg = "1.4"
 pdfboxAndroid = "2.0.27.0"
 bouncycastle = "1.78.1"
@@ -116,9 +113,6 @@ androidx-media3-session = { group = "androidx.media3", name = "media3-session", 
 androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 androidx-biometric = { group = "androidx.biometric", name = "biometric", version.ref = "biometric" }
 androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
-commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
-tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "xz" }
-junrar = { group = "com.github.junrar", name = "junrar", version.ref = "junrar" }
 androidsvg-aar = { group = "com.caverock", name = "androidsvg-aar", version.ref = "androidsvg" }
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfboxAndroid" }
 bouncycastle-prov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncycastle" }

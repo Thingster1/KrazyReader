@@ -15,7 +15,8 @@ import android.util.Xml
 import com.caverock.androidsvg.SVG
 import com.example.engine.common.BoundedStreams
 import com.example.engine.common.NaturalOrderComparator
-import com.example.engine.common.SeekableFdChannel
+import com.example.engine.common.SevenZipArchive
+import com.example.engine.common.SevenZipArchives
 import com.example.model.BookFormat
 import com.example.model.BookMetadata
 import com.example.model.Locator
@@ -26,11 +27,9 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.apache.commons.compress.archivers.zip.ZipFile
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.Closeable
-import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -55,10 +54,8 @@ class FxlDocumentEngine(
     private var svgDoc: SVG? = null
     private var svgRawText: String = ""
 
-    private var seekableChannel: SeekableFdChannel? = null
-    private var xpsZip: ZipFile? = null
+    private var xpsArchive: SevenZipArchive? = null
     private var xpsPages: List<String> = emptyList()
-    private var spooledTemp: File? = null
 
     private var djvuPages: List<DjvuPageInfo> = emptyList()
     private var djvuNavToc: List<TocEntry> = emptyList()
@@ -163,22 +160,11 @@ class FxlDocumentEngine(
     }
 
     private fun openXps(fallbackTitle: String) {
-        val channel = SeekableFdChannel.open(resolver, uri)
-        val zf = if (channel != null) {
-            seekableChannel = channel
-            ZipFile.builder().setSeekableByteChannel(channel).get()
-        } else {
-            val tmp = BoundedStreams.spoolToTempFileIfNeeded(resolver, uri, context.cacheDir, "xps_")
-            spooledTemp = tmp
-            ZipFile.builder().setFile(tmp).get()
-        }
-        xpsZip = zf
-        val pages = mutableListOf<String>()
-        val entries = zf.entries
-        while (entries.hasMoreElements()) {
-            val name = entries.nextElement().name
-            if (name.endsWith(".fpage", ignoreCase = true)) pages.add(name)
-        }
+        val zf = SevenZipArchives.open(context, uri, context.cacheDir, "xps_")
+        xpsArchive = zf
+        val pages = zf.entries.filter {
+            !it.isDirectory && it.path.endsWith(".fpage", ignoreCase = true)
+        }.map { it.path }.toMutableList()
         xpsPages = pages.sortedWith(NaturalOrderComparator)
         if (xpsPages.isEmpty()) throw ReaderException.CorruptArchive("XPS contains no .fpage pages")
         pageCount = xpsPages.size
@@ -295,10 +281,9 @@ class FxlDocumentEngine(
     }
 
     private fun renderXpsPage(pageIndex: Int, targetW: Int): Bitmap? {
-        val zf = xpsZip ?: return null
+        val zf = xpsArchive ?: return null
         val path = xpsPages.getOrNull(pageIndex) ?: return null
-        val entry = zf.getEntry(path) ?: return null
-        val xmlBytes = zf.getInputStream(entry).use { BoundedStreams.readBoundedBytes(it, 8 * 1024 * 1024) }
+        val xmlBytes = zf.read(path, 8 * 1024 * 1024) ?: return null
         val lines = parseXpsGlyphs(xmlBytes)
         val h = (targetW * 1.414f).toInt().coerceIn(320, 3200)
         val bmp = Bitmap.createBitmap(targetW, h, Bitmap.Config.ARGB_8888)
@@ -356,10 +341,9 @@ class FxlDocumentEngine(
             }
             BookFormat.SVG -> svgRawText
             BookFormat.XPS -> {
-                val zf = xpsZip ?: return@withLock ""
+                val zf = xpsArchive ?: return@withLock ""
                 val path = xpsPages.getOrNull(pageIndex) ?: return@withLock ""
-                val entry = zf.getEntry(path) ?: return@withLock ""
-                val xmlBytes = zf.getInputStream(entry).use { BoundedStreams.readBoundedBytes(it, 4 * 1024 * 1024) }
+                val xmlBytes = zf.read(path, 4 * 1024 * 1024) ?: return@withLock ""
                 parseXpsGlyphs(xmlBytes).joinToString("\n")
             }
             BookFormat.DJVU -> djvuPages.getOrNull(pageIndex)?.textLayer.orEmpty()
@@ -425,13 +409,10 @@ class FxlDocumentEngine(
         runCatching { pdfRenderer?.close() }
         runCatching { pdDocument?.close() }
         runCatching { pfd?.close() }
-        runCatching { xpsZip?.close() }
-        runCatching { seekableChannel?.close() }
-        runCatching { spooledTemp?.delete() }
+        runCatching { xpsArchive?.close() }
         pdfRenderer = null
         pdDocument = null
         pfd = null
-        xpsZip = null
-        seekableChannel = null
+        xpsArchive = null
     }
 }

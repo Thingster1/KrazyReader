@@ -10,6 +10,7 @@ import com.example.data.coil.BookCoverFetcher
 import com.example.data.db.FolioDatabase
 import com.example.data.preferences.SettingsRepository
 import com.example.data.scanner.LibraryScanner
+import com.example.engine.common.SevenZipArchives
 import com.example.engine.fxl.PdfToEpubConverter
 import com.example.services.dictionary.DictionaryEngine
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,7 @@ class FolioApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         // Crash recovery cleanup for orphaned PDF reflow temporary EPUBs
         appScope.launch {
+            runCatching { SevenZipArchives.ensureInitialized() }
             PdfToEpubConverter.cleanupCrashOrphans(database.folderWatcherDao())
         }
     }

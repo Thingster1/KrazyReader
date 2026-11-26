@@ -1,21 +1,19 @@
 package com.example.engine.comic
 
-import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Process
 import android.util.Xml
-import com.example.engine.common.BoundedStreams
 import com.example.engine.common.NaturalOrderComparator
-import com.example.engine.common.SeekableFdChannel
+import com.example.engine.common.SevenZipArchives
+import com.example.engine.common.SevenZipArchive
 import com.example.model.BookFormat
 import com.example.model.BookMetadata
 import com.example.model.ReaderException
 import com.example.model.TocEntry
 import com.example.model.Locator
-import com.github.junrar.Archive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,15 +22,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.apache.commons.compress.archivers.sevenz.SevenZFile
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.archivers.zip.ZipFile
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.Closeable
-import java.io.File
-import java.io.FileInputStream
-import java.io.InputStream
 import java.util.Locale
 
 data class ComicPageEntry(
@@ -58,15 +50,11 @@ class ComicArchiveReader(
     private val format: BookFormat
 ) : Closeable {
 
-    private val resolver: ContentResolver = context.contentResolver
     private val ioMutex = Mutex()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var prefetchJob: Job? = null
 
-    private var seekableChannel: SeekableFdChannel? = null
-    private var zipFile: ZipFile? = null
-    private var sevenZFile: SevenZFile? = null
-    private var spooledTempFile: File? = null
+    private var archive: SevenZipArchive? = null
 
     private var imageEntries: List<String> = emptyList()
     var comicInfo: ComicInfoMetadata = ComicInfoMetadata()
@@ -84,84 +72,18 @@ class ComicArchiveReader(
             var comicInfoBytes: ByteArray? = null
 
             when (format) {
-                BookFormat.CBZ -> {
-                    val channel = SeekableFdChannel.open(resolver, uri)
-                    val zf = if (channel != null) {
-                        seekableChannel = channel
-                        ZipFile.builder().setSeekableByteChannel(channel).get()
-                    } else {
-                        val tmp = BoundedStreams.spoolToTempFileIfNeeded(resolver, uri, context.cacheDir, "cbz_")
-                        spooledTempFile = tmp
-                        ZipFile.builder().setFile(tmp).get()
-                    }
-                    zipFile = zf
-                    val entries = zf.entries
-                    while (entries.hasMoreElements()) {
-                        val entry = entries.nextElement()
-                        if (!entry.isDirectory) {
-                            if (entry.name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                zf.getInputStream(entry).use { comicInfoBytes = BoundedStreams.readBoundedBytes(it, 512 * 1024) }
-                            } else if (isImageEntry(entry.name)) {
-                                allNames.add(entry.name)
-                            }
-                        }
-                    }
-                }
-                BookFormat.CB7 -> {
-                    val channel = SeekableFdChannel.open(resolver, uri)
-                    val sz = if (channel != null) {
-                        seekableChannel = channel
-                        SevenZFile.builder().setSeekableByteChannel(channel).get()
-                    } else {
-                        val tmp = BoundedStreams.spoolToTempFileIfNeeded(resolver, uri, context.cacheDir, "cb7_")
-                        spooledTempFile = tmp
-                        SevenZFile.builder().setFile(tmp).get()
-                    }
-                    sevenZFile = sz
-                    for (entry in sz.entries) {
-                        if (!entry.isDirectory) {
-                            if (entry.name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                comicInfoBytes = sz.getInputStream(entry).use { BoundedStreams.readBoundedBytes(it, 512 * 1024) }
-                            } else if (isImageEntry(entry.name)) {
-                                allNames.add(entry.name)
-                            }
-                        }
-                    }
-                }
-                BookFormat.CBT -> {
-                    openTarStream().use { tar ->
-                        var entry = tar.nextEntry
-                        while (entry != null) {
-                            if (!entry.isDirectory) {
-                                if (entry.name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                    comicInfoBytes = BoundedStreams.readBoundedBytes(tar, 512 * 1024)
-                                } else if (isImageEntry(entry.name)) {
-                                    allNames.add(entry.name)
-                                }
-                            }
-                            entry = tar.nextEntry
-                        }
-                    }
-                }
-                BookFormat.CBR -> {
-                    val tmp = BoundedStreams.spoolToTempFileIfNeeded(resolver, uri, context.cacheDir, "cbr_")
-                    spooledTempFile = tmp
-                    Archive(tmp).use { rar ->
-                        for (hdr in rar.fileHeaders) {
-                            if (!hdr.isDirectory) {
-                                val name = hdr.fileName
-                                if (name.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                                    rar.getInputStream(hdr).use {
-                                        comicInfoBytes = BoundedStreams.readBoundedBytes(it, 512 * 1024)
-                                    }
-                                } else if (isImageEntry(name)) {
-                                    allNames.add(name)
-                                }
-                            }
-                        }
-                    }
-                }
+                BookFormat.CBZ, BookFormat.CB7, BookFormat.CBR, BookFormat.CBT -> Unit
                 else -> throw ReaderException.UnsupportedFormat("Not a comic format: $format")
+            }
+            val opened = SevenZipArchives.open(context, uri, context.cacheDir, "comic_")
+            archive = opened
+            for (entry in opened.entries) {
+                if (entry.isDirectory) continue
+                if (entry.path.endsWith("ComicInfo.xml", ignoreCase = true)) {
+                    comicInfoBytes = opened.read(entry, 512 * 1024)
+                } else if (isImageEntry(entry.path)) {
+                    allNames.add(entry.path)
+                }
             }
 
             imageEntries = allNames.sortedWith(NaturalOrderComparator)
@@ -319,54 +241,9 @@ class ComicArchiveReader(
     }
 
     private fun readSingleEntryBytes(targetName: String): ByteArray? {
-        return when (format) {
-            BookFormat.CBZ -> {
-                val zf = zipFile ?: return null
-                val entry = zf.getEntry(targetName) ?: return null
-                zf.getInputStream(entry).use { BoundedStreams.readBoundedBytes(it, 24 * 1024 * 1024) }
-            }
-            BookFormat.CB7 -> {
-                val sz = sevenZFile ?: return null
-                // Seek/iterate single entry safely
-                for (entry in sz.entries) {
-                    if (entry.name == targetName) {
-                        return sz.getInputStream(entry).use { BoundedStreams.readBoundedBytes(it, 24 * 1024 * 1024) }
-                    }
-                }
-                null
-            }
-            BookFormat.CBT -> {
-                openTarStream().use { tar ->
-                    var entry = tar.nextEntry
-                    while (entry != null) {
-                        if (entry.name == targetName) {
-                            return BoundedStreams.readBoundedBytes(tar, 24 * 1024 * 1024)
-                        }
-                        entry = tar.nextEntry
-                    }
-                }
-                null
-            }
-            BookFormat.CBR -> {
-                val file = spooledTempFile ?: return null
-                Archive(file).use { rar ->
-                    val hdr = rar.fileHeaders.firstOrNull { it.fileName == targetName } ?: return null
-                    rar.getInputStream(hdr).use { BoundedStreams.readBoundedBytes(it, 24 * 1024 * 1024) }
-                }
-            }
-            else -> null
-        }
-    }
-
-    private fun openTarStream(): TarArchiveInputStream {
-        val tmp = spooledTempFile
-        val input: InputStream = if (tmp != null) {
-            FileInputStream(tmp)
-        } else {
-            resolver.openInputStream(uri)
-                ?: throw ReaderException.CorruptArchive("Cannot open CBT stream")
-        }
-        return TarArchiveInputStream(input)
+        val opened = archive ?: return null
+        val entry = opened.find(targetName) ?: return null
+        return runCatching { opened.read(entry, 24 * 1024 * 1024) }.getOrNull()
     }
 
     private fun isImageEntry(name: String): Boolean {
@@ -424,9 +301,7 @@ class ComicArchiveReader(
         pageWindow.clear()
         recyclePool.forEach { if (!it.isRecycled) it.recycle() }
         recyclePool.clear()
-        runCatching { zipFile?.close() }
-        runCatching { sevenZFile?.close() }
-        runCatching { seekableChannel?.close() }
-        runCatching { spooledTempFile?.delete() }
+        runCatching { archive?.close() }
+        archive = null
     }
 }

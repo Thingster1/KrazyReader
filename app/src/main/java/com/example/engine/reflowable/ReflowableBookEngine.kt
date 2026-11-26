@@ -7,7 +7,8 @@ import android.util.Xml
 import android.webkit.WebResourceResponse
 import androidx.webkit.WebViewAssetLoader
 import com.example.engine.common.BoundedStreams
-import com.example.engine.common.SeekableFdChannel
+import com.example.engine.common.SevenZipArchive
+import com.example.engine.common.SevenZipArchives
 import com.example.R
 import com.example.model.BookFormat
 import com.example.model.BookMetadata
@@ -24,12 +25,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.apache.commons.compress.archivers.zip.ZipFile
 import org.jsoup.Jsoup
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.Closeable
-import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -60,9 +59,7 @@ class ReflowableBookEngine(
     private val ioMutex = Mutex()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var seekableChannel: SeekableFdChannel? = null
-    private var epubZip: ZipFile? = null
-    private var spooledFile: File? = null
+    private var epubArchive: SevenZipArchive? = null
     private var opfBaseDir: String = ""
 
     private val resourceMap = ConcurrentHashMap<String, ByteArray>()
@@ -101,14 +98,14 @@ class ReflowableBookEngine(
             }
             BookFormat.DOCX -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertDocx(it, fallbackName, thresholdBytes)
+                    FormatConverters.convertDocx(it, fallbackName, thresholdBytes, context.cacheDir)
                 } ?: throw ReaderException.CorruptArchive("Cannot read DOCX stream")
                 resourceMap.putAll(conv.resources)
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.ODT, BookFormat.FODT -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertOdtOrFodt(it, format == BookFormat.FODT, fallbackName, thresholdBytes)
+                    FormatConverters.convertOdtOrFodt(it, format == BookFormat.FODT, fallbackName, thresholdBytes, context.cacheDir)
                 } ?: throw ReaderException.CorruptArchive("Cannot read ODT/FODT stream")
                 resourceMap.putAll(conv.resources)
                 registerConvertedChapters(conv.metadata, conv.chapters)
@@ -154,16 +151,8 @@ class ReflowableBookEngine(
     }
 
     private fun openEpubStreaming(fallbackName: String, thresholdBytes: Int) {
-        val channel = SeekableFdChannel.open(resolver, uri)
-        val zf = if (channel != null) {
-            seekableChannel = channel
-            ZipFile.builder().setSeekableByteChannel(channel).get()
-        } else {
-            val tmp = BoundedStreams.spoolToTempFileIfNeeded(resolver, uri, context.cacheDir, "epub_")
-            spooledFile = tmp
-            ZipFile.builder().setFile(tmp).get()
-        }
-        epubZip = zf
+        val zf = SevenZipArchives.open(context, uri, context.cacheDir, "epub_")
+        epubArchive = zf
 
         val containerBytes = readZipEntry(zf, "META-INF/container.xml")
             ?: throw ReaderException.CorruptArchive("EPUB missing META-INF/container.xml")
@@ -185,8 +174,7 @@ class ReflowableBookEngine(
 
         parsed.spineHrefs.forEachIndexed { spineIdx, href ->
             val fullPath = resolveOpfPath(href)
-            val entry = zf.getEntry(fullPath)
-            val uncompressedSize = entry?.size ?: 0L
+            val uncompressedSize = zf.find(fullPath)?.size ?: 0L
 
             if (uncompressedSize > thresholdBytes || parsed.spineHrefs.size == 1) {
                 // Lazy-read & split monolithic / oversized chapter on H1 and byte threshold
@@ -282,7 +270,7 @@ class ReflowableBookEngine(
         val rawHtml = ioMutex.withLock {
             chapterHtmlCache[chapterIndex] ?: run {
                 val loaded = chapter.inlineHtml ?: run {
-                    val zf = epubZip
+                    val zf = epubArchive
                     if (zf != null) readZipEntry(zf, chapter.assetPath)?.toString(Charsets.UTF_8).orEmpty()
                     else ""
                 }
@@ -306,7 +294,7 @@ class ReflowableBookEngine(
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             ioMutex.withLock {
                 if (!chapterHtmlCache.containsKey(nextIndex)) {
-                    val zf = epubZip ?: return@withLock
+                    val zf = epubArchive ?: return@withLock
                     val loaded = readZipEntry(zf, next.assetPath)?.toString(Charsets.UTF_8) ?: return@withLock
                     chapterHtmlCache[nextIndex] = loaded
                 }
@@ -476,7 +464,7 @@ class ReflowableBookEngine(
 
             val bytes = resourceMap[clean]
                 ?: resourceMap[clean.substringAfterLast('/')]
-                ?: epubZip?.let { zf ->
+                ?: epubArchive?.let { zf ->
                     readZipEntry(zf, clean) ?: readZipEntry(zf, resolveOpfPath(clean))
                 }
                 ?: return@PathHandler null
@@ -528,22 +516,16 @@ class ReflowableBookEngine(
     }
 
     private fun epubImageEntries(): List<String> {
-        val zf = epubZip ?: return emptyList()
-        val list = mutableListOf<String>()
-        val entries = zf.entries
-        while (entries.hasMoreElements()) {
-            val name = entries.nextElement().name
-            val lower = name.lowercase(Locale.ROOT)
-            if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")) {
-                list.add(name)
-            }
-        }
-        return list
+        val zf = epubArchive ?: return emptyList()
+        return zf.entries.filter { entry ->
+            val lower = entry.path.lowercase(Locale.ROOT)
+            !entry.isDirectory && (lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                lower.endsWith(".png") || lower.endsWith(".webp"))
+        }.map { it.path }
     }
 
-    private fun readZipEntry(zf: ZipFile, path: String): ByteArray? {
-        val entry = zf.getEntry(path) ?: return null
-        return zf.getInputStream(entry).use { BoundedStreams.readBoundedBytes(it, 24 * 1024 * 1024) }
+    private fun readZipEntry(zf: SevenZipArchive, path: String): ByteArray? {
+        return zf.find(path)?.let { runCatching { zf.read(it, 24 * 1024 * 1024) }.getOrNull() }
     }
 
     private fun resolveOpfPath(href: String): String {
@@ -551,15 +533,12 @@ class ReflowableBookEngine(
         return if (opfBaseDir.isBlank()) clean else "$opfBaseDir/$clean"
     }
 
-    private fun peekChapterTitle(zf: ZipFile, path: String): String? {
-        val entry = zf.getEntry(path) ?: return null
+    private fun peekChapterTitle(zf: SevenZipArchive, path: String): String? {
+        val entry = zf.find(path) ?: return null
         return runCatching {
-            zf.getInputStream(entry).use { stream ->
-                val buf = ByteArray(16 * 1024)
-                val n = stream.read(buf)
-                if (n <= 0) return@use null
-                HtmlSplitter.extractXhtmlTitle(String(buf, 0, n, Charsets.UTF_8))
-            }
+            val bytes = zf.read(entry, 24 * 1024 * 1024)
+            if (bytes.isEmpty()) return@runCatching null
+            HtmlSplitter.extractXhtmlTitle(String(bytes, 0, minOf(bytes.size, 16 * 1024), Charsets.UTF_8))
         }.getOrNull()
     }
 
@@ -701,8 +680,7 @@ class ReflowableBookEngine(
         prefetchScope.cancel()
         chapterHtmlCache.clear()
         resourceMap.clear()
-        runCatching { epubZip?.close() }
-        runCatching { seekableChannel?.close() }
-        runCatching { spooledFile?.delete() }
+        runCatching { epubArchive?.close() }
+        epubArchive = null
     }
 }

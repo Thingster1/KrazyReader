@@ -15,8 +15,8 @@ import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 
 /**
- * Wraps a ParcelFileDescriptor's FileChannel as a SeekableByteChannel so ZipFile,
- * SevenZFile, MOBI, and CHM readers stream directly from the OS file descriptor
+ * Wraps a ParcelFileDescriptor's FileChannel as a SeekableByteChannel so 7-Zip-JBinding,
+ * MOBI, and CHM readers stream directly from the OS file descriptor
  * without loading the archive into RAM. Closes deterministically.
  */
 class SeekableFdChannel private constructor(

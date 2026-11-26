@@ -3,11 +3,12 @@ package com.example.engine.reflowable
 import android.util.Base64
 import android.util.Xml
 import com.example.engine.common.BoundedStreams
+import com.example.engine.common.SevenZipArchives
 import com.example.model.BookFormat
 import com.example.model.BookMetadata
-import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
 import java.util.Locale
 
@@ -162,21 +163,23 @@ object FormatConverters {
         )
     }
 
-    fun convertDocx(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
+    fun convertDocx(
+        input: InputStream,
+        fallbackTitle: String,
+        byteThreshold: Int,
+        cacheDir: File
+    ): ConvertedBook {
         val resources = LinkedHashMap<String, ByteArray>()
         var docXml: ByteArray? = null
-        ZipArchiveInputStream(input).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    val name = entry.name
-                    if (name == "word/document.xml") {
-                        docXml = BoundedStreams.readBoundedBytes(zis, 16 * 1024 * 1024)
-                    } else if (name.startsWith("word/media/")) {
-                        resources[name] = BoundedStreams.readBoundedBytes(zis, 8 * 1024 * 1024)
-                    }
+        SevenZipArchives.openInputStream(input, cacheDir, "docx_").use { zf ->
+            for (entry in zf.entries) {
+                if (entry.isDirectory) continue
+                val name = entry.path
+                if (name == "word/document.xml") {
+                    docXml = zf.read(entry, 16 * 1024 * 1024)
+                } else if (name.startsWith("word/media/")) {
+                    resources[name] = zf.read(entry, 8 * 1024 * 1024)
                 }
-                entry = zis.nextEntry
             }
         }
         val bodyHtml = StringBuilder()
@@ -229,24 +232,22 @@ object FormatConverters {
         input: InputStream,
         isFodt: Boolean,
         fallbackTitle: String,
-        byteThreshold: Int
+        byteThreshold: Int,
+        cacheDir: File
     ): ConvertedBook {
         val resources = LinkedHashMap<String, ByteArray>()
         var contentXml: ByteArray? = null
         if (isFodt) {
             contentXml = BoundedStreams.readBoundedBytes(input, 16 * 1024 * 1024)
         } else {
-            ZipArchiveInputStream(input).use { zis ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory) {
-                        if (entry.name == "content.xml") {
-                            contentXml = BoundedStreams.readBoundedBytes(zis, 16 * 1024 * 1024)
-                        } else if (entry.name.startsWith("Pictures/")) {
-                            resources[entry.name] = BoundedStreams.readBoundedBytes(zis, 8 * 1024 * 1024)
-                        }
+            SevenZipArchives.openInputStream(input, cacheDir, "odt_").use { zf ->
+                for (entry in zf.entries) {
+                    if (entry.isDirectory) continue
+                    if (entry.path == "content.xml") {
+                        contentXml = zf.read(entry, 16 * 1024 * 1024)
+                    } else if (entry.path.startsWith("Pictures/")) {
+                        resources[entry.path] = zf.read(entry, 8 * 1024 * 1024)
                     }
-                    entry = zis.nextEntry
                 }
             }
         }

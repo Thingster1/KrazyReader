@@ -153,7 +153,6 @@ dependencies {
   implementation(libs.sevenzipjbinding.android)
   implementation(libs.djvulibre.aar)
   implementation(libs.flexmark)
-  implementation(libs.commons.compress)
   implementation(libs.androidsvg.aar)
   implementation(libs.bouncycastle.prov)
   implementation(libs.jsoup)

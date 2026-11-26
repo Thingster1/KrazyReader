@@ -3,17 +3,17 @@ package com.example.services.dictionary
 import android.content.Context
 import android.net.Uri
 import com.example.engine.common.BoundedStreams
+import com.example.engine.common.SevenZipArchives
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
-import java.util.zip.GZIPInputStream
+import net.sf.sevenzipjbinding.ArchiveFormat
 
 enum class DictionaryFormat { STARDICT, SLOB, MDICT, BABYLON }
 
@@ -94,7 +94,7 @@ class DictionaryEngine(private val context: Context) {
             val idxBytes = idxFile.readBytes()
             val rawDict = dictFile.readBytes()
             val dictBytes = if (dictFile.name.endsWith(".dz")) {
-                runCatching { GZIPInputStream(ByteArrayInputStream(rawDict)).readBytes() }.getOrDefault(rawDict)
+                runCatching { decompressGzip(rawDict) }.getOrDefault(rawDict)
             } else rawDict
 
             var pos = 0
@@ -160,14 +160,21 @@ class DictionaryEngine(private val context: Context) {
         // Babylon BGL begins with 0x12 0x34 0x00 0x01/0x02 header followed by gzipped body
         val gzStart = findGzipHeader(bytes)
         val decompressed = if (gzStart >= 0) {
-            runCatching {
-                GZIPInputStream(ByteArrayInputStream(bytes, gzStart, bytes.size - gzStart)).readBytes()
-            }.getOrDefault(bytes)
+            runCatching { decompressGzip(bytes.copyOfRange(gzStart, bytes.size)) }.getOrDefault(bytes)
         } else bytes
         val count = indexReadablePairs(name, decompressed, DictionaryFormat.BABYLON)
         val info = LoadedDictionaryInfo("bgl_$name", name, DictionaryFormat.BABYLON, count)
         registerInfo(info)
         return info
+    }
+
+    private fun decompressGzip(bytes: ByteArray): ByteArray {
+        SevenZipArchives.openBytes(bytes, ArchiveFormat.GZIP).use { archive ->
+            val entry = archive.entries.firstOrNull { !it.isDirectory }
+                ?: archive.entries.firstOrNull()
+                ?: error("Gzip stream contains no entries")
+            return archive.read(entry, 128 * 1024 * 1024)
+        }
     }
 
     private fun findGzipHeader(bytes: ByteArray): Int {

@@ -18,10 +18,9 @@ import coil.key.Keyer
 import coil.request.Options
 import com.caverock.androidsvg.SVG
 import com.example.engine.common.NaturalOrderComparator
-import com.example.engine.common.SeekableFdChannel
+import com.example.engine.common.SevenZipArchives
 import com.example.engine.reflowable.MobiParser
 import com.example.model.BookFormat
-import org.apache.commons.compress.archivers.zip.ZipFile
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -109,32 +108,16 @@ class BookCoverFetcher(
                     bmp
                 }
             }
-            BookFormat.CBZ -> {
-                SeekableFdChannel.open(resolver, uri)?.use { ch ->
-                    ZipFile.builder().setSeekableByteChannel(ch).get().use { zf ->
-                        val firstImg = zf.entries.toList()
-                            .filter { !it.isDirectory && isImg(it.name) }
-                            .map { it.name }
-                            .sortedWith(NaturalOrderComparator)
-                            .firstOrNull() ?: return@use null
-                        zf.getInputStream(zf.getEntry(firstImg)).use { s ->
-                            decodeSampledBytes(s.readBytes(), targetW, targetH)
-                        }
-                    }
-                }
-            }
-            BookFormat.EPUB -> {
-                SeekableFdChannel.open(resolver, uri)?.use { ch ->
-                    ZipFile.builder().setSeekableByteChannel(ch).get().use { zf ->
-                        val coverEntry = zf.entries.toList().firstOrNull {
-                            !it.isDirectory && isImg(it.name) && it.name.contains("cover", ignoreCase = true)
-                        } ?: zf.entries.toList().firstOrNull { !it.isDirectory && isImg(it.name) }
-                        coverEntry?.let { entry ->
-                            zf.getInputStream(entry).use { s ->
-                                decodeSampledBytes(s.readBytes(), targetW, targetH)
-                            }
-                        }
-                    }
+            BookFormat.CBZ, BookFormat.EPUB -> {
+                SevenZipArchives.open(context, uri, context.cacheDir, "cover_").use { zf ->
+                    val images = zf.entries.filter { !it.isDirectory && isImg(it.path) }
+                    val cover = if (format == BookFormat.EPUB) {
+                        images.firstOrNull { it.path.contains("cover", ignoreCase = true) }
+                            ?: images.firstOrNull()
+                    } else {
+                        images.sortedWith(compareBy(NaturalOrderComparator) { it.path }).firstOrNull()
+                    } ?: return@use null
+                    zf.read(cover, 24 * 1024 * 1024)?.let { decodeSampledBytes(it, targetW, targetH) }
                 }
             }
             BookFormat.FB2 -> {

@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import com.example.data.db.FolderWatcherDao
 import com.example.data.db.TempArtifactEntity
+import com.example.engine.common.SevenZipArchives
+import com.example.engine.common.SevenZipOutputItem
 import com.example.engine.reflowable.HtmlSplitter
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -11,9 +13,6 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 /**
  * Converts a PDF into a temporary EPUB for ReflowableViewer (PDF Reflow),
@@ -100,22 +99,11 @@ object PdfToEpubConverter {
         author: String,
         chapters: List<Pair<String, String>>
     ) {
-        ZipOutputStream(FileOutputStream(outFile)).use { zos ->
-            // mimetype uncompressed first entry per EPUB spec
-            val mimeBytes = "application/epub+zip".toByteArray(Charsets.US_ASCII)
-            val mimeEntry = ZipEntry("mimetype").apply {
-                method = ZipEntry.STORED
-                size = mimeBytes.size.toLong()
-                compressedSize = mimeBytes.size.toLong()
-                crc = java.util.zip.CRC32().apply { update(mimeBytes) }.value
-            }
-            zos.putNextEntry(mimeEntry)
-            zos.write(mimeBytes)
-            zos.closeEntry()
-
-            // META-INF/container.xml
-            zos.putNextEntry(ZipEntry("META-INF/container.xml"))
-            zos.write(
+        val items = mutableListOf<SevenZipOutputItem>()
+        items.add(SevenZipOutputItem("mimetype", "application/epub+zip".toByteArray(Charsets.US_ASCII)))
+        items.add(
+            SevenZipOutputItem(
+                "META-INF/container.xml",
                 """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -125,34 +113,31 @@ object PdfToEpubConverter {
                 </container>
                 """.trimIndent().toByteArray(Charsets.UTF_8)
             )
-            zos.closeEntry()
+        )
 
-            // Chapters
-            val manifestItems = StringBuilder()
-            val spineItems = StringBuilder()
-            val navPoints = StringBuilder()
+        val manifestItems = StringBuilder()
+        val spineItems = StringBuilder()
+        val navPoints = StringBuilder()
 
-            chapters.forEachIndexed { idx, (chTitle, chHtml) ->
-                val fileName = "chapter_$idx.xhtml"
-                zos.putNextEntry(ZipEntry("OEBPS/$fileName"))
-                zos.write(chHtml.toByteArray(Charsets.UTF_8))
-                zos.closeEntry()
+        chapters.forEachIndexed { idx, (chTitle, chHtml) ->
+            val fileName = "chapter_$idx.xhtml"
+            items.add(SevenZipOutputItem("OEBPS/$fileName", chHtml.toByteArray(Charsets.UTF_8)))
 
-                manifestItems.append("""<item id="ch_$idx" href="$fileName" media-type="application/xhtml+xml"/>""").append('\n')
-                spineItems.append("""<itemref idref="ch_$idx"/>""").append('\n')
-                navPoints.append(
-                    """
-                    <navPoint id="nav_$idx" playOrder="${idx + 1}">
-                      <navLabel><text>${HtmlSplitter.escapeHtml(chTitle)}</text></navLabel>
-                      <content src="$fileName"/>
-                    </navPoint>
-                    """.trimIndent()
-                ).append('\n')
-            }
+            manifestItems.append("""<item id="ch_$idx" href="$fileName" media-type="application/xhtml+xml"/>""").append('\n')
+            spineItems.append("""<itemref idref="ch_$idx"/>""").append('\n')
+            navPoints.append(
+                """
+                <navPoint id="nav_$idx" playOrder="${idx + 1}">
+                  <navLabel><text>${HtmlSplitter.escapeHtml(chTitle)}</text></navLabel>
+                  <content src="$fileName"/>
+                </navPoint>
+                """.trimIndent()
+            ).append('\n')
+        }
 
-            // OEBPS/toc.ncx
-            zos.putNextEntry(ZipEntry("OEBPS/toc.ncx"))
-            zos.write(
+        items.add(
+            SevenZipOutputItem(
+                "OEBPS/toc.ncx",
                 """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
@@ -162,11 +147,10 @@ object PdfToEpubConverter {
                 </ncx>
                 """.trimIndent().toByteArray(Charsets.UTF_8)
             )
-            zos.closeEntry()
-
-            // OEBPS/content.opf
-            zos.putNextEntry(ZipEntry("OEBPS/content.opf"))
-            zos.write(
+        )
+        items.add(
+            SevenZipOutputItem(
+                "OEBPS/content.opf",
                 """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
@@ -185,7 +169,7 @@ object PdfToEpubConverter {
                 </package>
                 """.trimIndent().toByteArray(Charsets.UTF_8)
             )
-            zos.closeEntry()
-        }
+        )
+        SevenZipArchives.writeZip(outFile, items)
     }
 }
