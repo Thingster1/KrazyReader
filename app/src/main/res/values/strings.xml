@@ -1,11 +1,11 @@
 <resources>
     <string name="app_name">Krazy Reader</string>
-    <string name="library_title">Library</string>
-    <string name="shelves_title">Shelves</string>
+    <string name="library_title">Books</string>
+    <string name="shelves_title">Books</string>
     <string name="companion_title">Companion</string>
     <string name="settings_title">Settings</string>
     <string name="import_book">Import Book</string>
-    <string name="add_folder">Watch Folder</string>
+    <string name="add_folder">Mount Folder</string>
     <string name="missing_files_title">Missing Files Detected</string>
     <string name="rescan_parent">Rescan Parent Folder</string>
     <string name="scan_all_dirs">Scan All Directories</string>

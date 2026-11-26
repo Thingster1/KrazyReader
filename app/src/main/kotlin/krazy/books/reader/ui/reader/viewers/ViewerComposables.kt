@@ -1,0 +1,1033 @@
+package krazy.books.reader.ui.reader.viewers
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewAssetLoader
+import krazy.books.reader.engine.reflowable.ContrastAndTexture
+import krazy.books.reader.model.AnimationSettings
+import krazy.books.reader.model.AudioSettings
+import krazy.books.reader.model.BookFormat
+import krazy.books.reader.model.ComicColorMode
+import krazy.books.reader.model.ComicLayoutMode
+import krazy.books.reader.model.ComicSettings
+import krazy.books.reader.model.DjvuSettings
+import krazy.books.reader.model.LibraryBgMode
+import krazy.books.reader.model.LibrarySettings
+import krazy.books.reader.model.PageDirection
+import krazy.books.reader.model.PageTurnAnimation
+import krazy.books.reader.model.PdfSettings
+import krazy.books.reader.model.RflBackgroundType
+import krazy.books.reader.model.RflDisplayMode
+import krazy.books.reader.model.RflSettings
+import krazy.books.reader.model.SecuritySettings
+import krazy.books.reader.model.SvgSettings
+import krazy.books.reader.model.ToolbarSettings
+import krazy.books.reader.model.XpsSettings
+import krazy.books.reader.services.audio.AudioPlayerController
+import krazy.books.reader.services.sync.BrowserBridge
+import krazy.books.reader.ui.components.CoverImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+object ConditionalCutPaste {
+    fun shouldShowCutPaste(hasEditableInputFocus: Boolean): Boolean = hasEditableInputFocus
+}
+
+@Composable
+fun CustomSelectionMenuBar(
+    selectedText: String,
+    hasEditableInputFocus: Boolean = false,
+    onCopy: (String) -> Unit,
+    onHighlight: (String) -> Unit,
+    onDictionaryLookup: (String) -> Unit,
+    onCut: () -> Unit = {},
+    onPaste: () -> Unit = {},
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.testTag("custom_selection_menu"),
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 8.dp,
+        shadowElevation = 8.dp,
+        color = MaterialTheme.colorScheme.surface
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            IconButton(onClick = { onCopy(selectedText); onDismiss() }) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
+            }
+            IconButton(onClick = { onHighlight(selectedText); onDismiss() }) {
+                Icon(Icons.Default.BookmarkAdd, contentDescription = "Highlight & Note")
+            }
+            IconButton(
+                onClick = { onDictionaryLookup(selectedText); onDismiss() },
+                modifier = Modifier.testTag("selection_dict_button")
+            ) {
+                Icon(Icons.Default.Translate, contentDescription = "Dictionary")
+            }
+            if (ConditionalCutPaste.shouldShowCutPaste(hasEditableInputFocus)) {
+                IconButton(onClick = { onCut(); onDismiss() }) {
+                    Icon(Icons.Default.ContentCut, contentDescription = "Cut")
+                }
+                IconButton(onClick = { onPaste(); onDismiss() }) {
+                    Icon(Icons.Default.ContentPaste, contentDescription = "Paste")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ComicViewerSurface(
+    host: ComicViewerHost,
+    comicSettings: ComicSettings,
+    animationSettings: AnimationSettings,
+    rflBgThemeHex: Long,
+    tapToTurnPages: Boolean,
+    swipeToTurnPages: Boolean,
+    toolbarSettings: ToolbarSettings = ToolbarSettings(),
+    onTapLeft: () -> Unit,
+    onTapCenter: () -> Unit,
+    onTapRight: () -> Unit
+) {
+    val locator by host.locatorFlow.collectAsState()
+    val turnEpoch by host.turnEpoch.collectAsState()
+    val curlBitmap by host.curlSnapshot.collectAsState()
+    val totalPages = host.reader?.pageCount ?: 1
+    var scale by remember(comicSettings.zoomLock) { mutableFloatStateOf(1f) }
+    var offset by remember(comicSettings.zoomLock) { mutableStateOf(Offset.Zero) }
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { toolbarSettings.swipeThresholdDp.coerceIn(24f, 160f).dp.toPx() }
+    val tapFrac = toolbarSettings.tapZoneWidthFraction.coerceIn(0.15f, 0.40f)
+    val themeSurface = MaterialTheme.colorScheme.surface
+
+    val colorFilter: ColorFilter? = remember(comicSettings.colorMode, comicSettings.tintWithTheme, rflBgThemeHex, themeSurface) {
+        when {
+            comicSettings.colorMode == ComicColorMode.BLACK_AND_WHITE -> ColorFilter.colorMatrix(
+                androidx.compose.ui.graphics.ColorMatrix().apply { setToSaturation(0f) }
+            )
+            comicSettings.colorMode == ComicColorMode.THEMED_80 -> {
+                ColorFilter.tint(Color(rflBgThemeHex).copy(alpha = 0.80f), BlendMode.Multiply)
+            }
+            comicSettings.tintWithTheme -> {
+                ColorFilter.tint(themeSurface.copy(alpha = 0.90f), BlendMode.Multiply)
+            }
+            else -> null
+        }
+    }
+
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        if (!comicSettings.zoomLock) {
+            scale = (scale * zoomChange).coerceIn(1f, 4f)
+            offset = if (scale > 1.05f) offset + panChange else Offset.Zero
+        }
+    }
+
+    val animProgress = remember { Animatable(1f) }
+    LaunchedEffect(turnEpoch) {
+        if (turnEpoch > 0 &&
+            animationSettings.pageTurnAnimation != PageTurnAnimation.NONE &&
+            animationSettings.pageTurnAnimation != PageTurnAnimation.CURL
+        ) {
+            animProgress.snapTo(0f)
+            animProgress.animateTo(1f, tween(animationSettings.durationMs.coerceIn(150, 600)))
+        } else {
+            animProgress.snapTo(1f)
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (comicSettings.tintWithTheme) themeSurface else Color.Black)
+            .pointerInput(tapToTurnPages, tapFrac, comicSettings.zoomLock, comicSettings.direction) {
+                detectTapGestures { tap ->
+                    val xRatio = tap.x / size.width
+                    when {
+                        tapToTurnPages && xRatio < tapFrac -> onTapLeft()
+                        tapToTurnPages && xRatio > (1f - tapFrac) -> onTapRight()
+                        else -> onTapCenter()
+                    }
+                }
+            }
+            .pointerInput(swipeToTurnPages, swipeThresholdPx, comicSettings.direction, comicSettings.layoutMode, comicSettings.zoomLock, scale) {
+                if (swipeToTurnPages && comicSettings.layoutMode != ComicLayoutMode.SCROLL && scale <= 1.05f) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lastPos = down.position
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            val delta = change.position - lastPos
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            lastPos = change.position
+                        }
+                        if (comicSettings.direction == PageDirection.HORIZONTAL) {
+                            if (abs(totalDx) > abs(totalDy) && abs(totalDx) > swipeThresholdPx) {
+                                if (totalDx < 0f) onTapRight() else onTapLeft()
+                            }
+                        } else {
+                            if (abs(totalDy) > abs(totalDx) && abs(totalDy) > swipeThresholdPx) {
+                                if (totalDy < 0f) onTapRight() else onTapLeft()
+                            }
+                        }
+                    }
+                }
+            }
+            .then(
+                if (!comicSettings.zoomLock) Modifier.transformable(transformState) else Modifier
+            )
+    ) {
+        val targetW = constraints.maxWidth.coerceAtLeast(720)
+        val targetH = constraints.maxHeight.coerceAtLeast(1080)
+
+        if (comicSettings.layoutMode == ComicLayoutMode.SCROLL) {
+            if (comicSettings.direction == PageDirection.VERTICAL) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
+                ) {
+                    items(totalPages) { idx ->
+                        ComicBitmapPage(host, idx, targetW, targetH, colorFilter, Modifier.fillMaxWidth())
+                    }
+                }
+            } else {
+                LazyRow(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
+                ) {
+                    items(totalPages) { idx ->
+                        ComicBitmapPage(host, idx, targetW, targetH, colorFilter, Modifier.fillParentMaxHeight())
+                    }
+                }
+            }
+        } else {
+            val idx = locator.pageIndex
+            var leftBmp by remember(idx) { mutableStateOf<Bitmap?>(null) }
+            var rightBmp by remember(idx, comicSettings.layoutMode) { mutableStateOf<Bitmap?>(null) }
+
+            DisposableEffect(host) {
+                host.snapshotRequester = { leftBmp?.copy(Bitmap.Config.ARGB_8888, false) }
+                onDispose { host.snapshotRequester = null }
+            }
+
+            LaunchedEffect(idx, comicSettings.layoutMode, comicSettings.skipCoverInTwoPage) {
+                leftBmp = host.loadPage(idx, targetW, targetH)
+                val showTwo = comicSettings.layoutMode == ComicLayoutMode.TWO_PAGE &&
+                    !(comicSettings.skipCoverInTwoPage && idx == 0) &&
+                    leftBmp?.let { host.reader?.isSpreadAspectRatio(it) == false } == true &&
+                    idx + 1 < totalPages
+                rightBmp = if (showTwo) host.loadPage(idx + 1, targetW / 2, targetH) else null
+            }
+
+            val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
+            val p = animProgress.value
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x + if (animationSettings.pageTurnAnimation == PageTurnAnimation.SLIDE) {
+                            turnDir * (1f - p) * size.width * 0.35f
+                        } else 0f
+                        translationY = offset.y
+                        alpha = if (animationSettings.pageTurnAnimation == PageTurnAnimation.FADE) 0.25f + 0.75f * p else 1f
+                    },
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val bmp1 = leftBmp
+                if (bmp1 == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                } else {
+                    Image(
+                        bitmap = bmp1.asImageBitmap(),
+                        contentDescription = "Comic page ${idx + 1}",
+                        contentScale = ContentScale.Fit,
+                        colorFilter = colorFilter,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    rightBmp?.let { bmp2 ->
+                        Image(
+                            bitmap = bmp2.asImageBitmap(),
+                            contentDescription = "Comic page ${idx + 2}",
+                            contentScale = ContentScale.Fit,
+                            colorFilter = colorFilter,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        )
+                    }
+                }
+            }
+        }
+
+        if (animationSettings.pageTurnAnimation == PageTurnAnimation.CURL && curlBitmap != null) {
+            PageTurnWrinkleGLView(
+                bitmap = curlBitmap,
+                turnDirection = host.lastTurnDirection,
+                enableWrinkleMesh = animationSettings.enableWrinkleMesh,
+                meshPoints = animationSettings.meshPoints,
+                durationMs = animationSettings.durationMs,
+                tintColor = if (comicSettings.tintWithTheme) themeSurface else Color.White,
+                onAnimationFinished = { host.clearCurlSnapshot() },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+private fun ComicBitmapPage(
+    host: ComicViewerHost,
+    index: Int,
+    targetW: Int,
+    targetH: Int,
+    colorFilter: ColorFilter?,
+    modifier: Modifier = Modifier
+) {
+    var bmp by remember(index) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(index) {
+        bmp = host.loadPage(index, targetW, targetH)
+    }
+    val current = bmp
+    if (current != null && !current.isRecycled) {
+        Image(
+            bitmap = current.asImageBitmap(),
+            contentDescription = "Comic page ${index + 1}",
+            contentScale = ContentScale.FillWidth,
+            colorFilter = colorFilter,
+            modifier = modifier
+        )
+    } else {
+        Box(modifier = modifier.height(360.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp))
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+@Composable
+fun ReflowableViewerSurface(
+    host: ReflowableViewerHost,
+    rflSettings: RflSettings,
+    animationSettings: AnimationSettings,
+    securitySettings: SecuritySettings,
+    tapToTurnPages: Boolean,
+    swipeToTurnPages: Boolean,
+    toolbarSettings: ToolbarSettings = ToolbarSettings(),
+    librarySettings: LibrarySettings = LibrarySettings(),
+    onTapLeft: () -> Unit,
+    onTapCenter: () -> Unit,
+    onTapRight: () -> Unit,
+    onSelectionChanged: (String) -> Unit,
+    onExternalLink: (String) -> Unit
+) {
+    val html by host.currentHtml.collectAsState()
+    val meta by host.metadataFlow.collectAsState()
+    val settingsTick by host.settingsTick.collectAsState()
+    val turnEpoch by host.turnEpoch.collectAsState()
+    val curlBitmap by host.curlSnapshot.collectAsState()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+
+    val primaryBg = rflSettings.primaryBgColorHex()
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    var wallpaperBmp by remember { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(
+        rflSettings.backgroundType,
+        primaryBg,
+        librarySettings.bgMode,
+        librarySettings.selectedWallpaperPreset,
+        librarySettings.bgImageUri
+    ) {
+        wallpaperBmp = withContext(Dispatchers.IO) {
+            when {
+                librarySettings.bgMode == LibraryBgMode.IMAGE_ADAPTIVE ||
+                    librarySettings.bgMode == LibraryBgMode.IMAGE_DIRECT -> {
+                    ContrastAndTexture.resolveWallpaperBitmap(context, librarySettings, maxDimension = 720)
+                }
+                rflSettings.backgroundType != RflBackgroundType.SOLID &&
+                    rflSettings.backgroundType != RflBackgroundType.IMAGE -> {
+                    ContrastAndTexture.generateProceduralTexture(rflSettings.backgroundType, primaryBg)
+                }
+                else -> null
+            }
+        }
+    }
+
+    val assetLoader = remember(host) {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/book/", host.engine?.createAssetPathHandler() ?: WebViewAssetLoader.PathHandler { null })
+            .build()
+    }
+
+    val locator by host.locatorFlow.collectAsState()
+    LaunchedEffect(settingsTick, securitySettings.allowBookJs, toolbarSettings.contrastRatio, toolbarSettings.eyeComfortMode) {
+        host.loadChapter(locator.chapterIndex, locator.scrollOffsetRatio)
+    }
+
+    DisposableEffect(host) {
+        host.snapshotRequester = {
+            val wv = host.webViewRef
+            if (wv != null && wv.width > 0 && wv.height > 0) {
+                runCatching {
+                    val bmp = Bitmap.createBitmap(wv.width, wv.height, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bmp)
+                    canvas.drawColor((primaryBg or 0xFF000000L).toInt())
+                    wv.draw(canvas)
+                    bmp
+                }.getOrNull()
+            } else null
+        }
+        onDispose { host.snapshotRequester = null }
+    }
+
+    val effectiveAnim = animationSettings.pageTurnAnimation
+    val animProgress = remember { Animatable(1f) }
+    LaunchedEffect(turnEpoch, locator.chapterIndex) {
+        if (turnEpoch > 0 && effectiveAnim != PageTurnAnimation.NONE && effectiveAnim != PageTurnAnimation.CURL) {
+            animProgress.snapTo(0f)
+            animProgress.animateTo(1f, animationSpec = tween(durationMillis = animationSettings.durationMs.coerceIn(150, 600)))
+        } else {
+            animProgress.snapTo(1f)
+        }
+    }
+
+    var isSelectionModeActive by remember { mutableStateOf(false) }
+    val swipeThresholdPx = with(density) { toolbarSettings.swipeThresholdDp.coerceIn(24f, 160f).dp.toPx() }
+    val tapFrac = toolbarSettings.tapZoneWidthFraction.coerceIn(0.15f, 0.40f)
+
+    val latestTapTurn = androidx.compose.runtime.rememberUpdatedState(tapToTurnPages)
+    val latestSwipeTurn = androidx.compose.runtime.rememberUpdatedState(swipeToTurnPages)
+    val latestTapFrac = androidx.compose.runtime.rememberUpdatedState(tapFrac)
+    val latestSwipeThreshold = androidx.compose.runtime.rememberUpdatedState(swipeThresholdPx)
+    val latestFlingVelocity = androidx.compose.runtime.rememberUpdatedState(toolbarSettings.flingVelocityThreshold)
+    val latestDirection = androidx.compose.runtime.rememberUpdatedState(rflSettings.direction)
+    val latestDisplayMode = androidx.compose.runtime.rememberUpdatedState(rflSettings.displayMode)
+    val latestOnLeft = androidx.compose.runtime.rememberUpdatedState(onTapLeft)
+    val latestOnCenter = androidx.compose.runtime.rememberUpdatedState(onTapCenter)
+    val latestOnRight = androidx.compose.runtime.rememberUpdatedState(onTapRight)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(primaryBg)),
+        contentAlignment = Alignment.Center
+    ) {
+        val bgBmp = wallpaperBmp
+        if (bgBmp != null && !bgBmp.isRecycled) {
+            Image(
+                bitmap = bgBmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                alpha = if (librarySettings.bgMode == LibraryBgMode.IMAGE_ADAPTIVE) 0.22f else 1f,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        val frameModifier = if (meta.isFixedLayoutRfxl) {
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+        } else {
+            Modifier.fillMaxSize()
+        }
+
+        val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
+        val p = animProgress.value
+        val animatedModifier = frameModifier.graphicsLayer {
+            when (effectiveAnim) {
+                PageTurnAnimation.NONE, PageTurnAnimation.CURL -> Unit
+                PageTurnAnimation.FADE -> alpha = 0.25f + 0.75f * p
+                PageTurnAnimation.SLIDE -> {
+                    if (rflSettings.direction == PageDirection.HORIZONTAL) {
+                        translationX = turnDir * (1f - p) * size.width * 0.35f
+                    } else {
+                        translationY = turnDir * (1f - p) * size.height * 0.25f
+                    }
+                    alpha = 0.55f + 0.45f * p
+                }
+            }
+        }
+
+        Box(modifier = animatedModifier) {
+            AndroidView(
+                factory = { ctx ->
+                    KrazyWebView(ctx).apply {
+                        setBackgroundColor(AndroidColor.TRANSPARENT)
+                        settings.javaScriptEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        settings.useWideViewPort = meta.isFixedLayoutRfxl
+                        settings.loadWithOverviewMode = meta.isFixedLayoutRfxl
+                        isLongClickable = true
+
+                        val jsBridge = WebViewJsInterface(
+                            onSelection = { txt ->
+                                host.lastSelectedText = txt
+                                onSelectionChanged(txt)
+                            },
+                            onLink = { href ->
+                                if (href.startsWith("http://") || href.startsWith("https://")) {
+                                    onExternalLink(href)
+                                } else {
+                                    val chIdx = host.engine?.resolveInternalLinkChapterIndex(href)
+                                    if (chIdx != null) {
+                                        scope.launch { host.loadChapter(chIdx) }
+                                    }
+                                }
+                            },
+                            onSubPageChangedCallback = { pIdx, pTot ->
+                                host.updateSubPageState(pIdx, pTot)
+                            }
+                        )
+                        addJavascriptInterface(jsBridge, WebViewJsInterface.BRIDGE_NAME)
+
+                        onSelectionActionMode = { active ->
+                            isSelectionModeActive = active
+                            if (!active) {
+                                host.lastSelectedText = ""
+                                onSelectionChanged("")
+                            }
+                        }
+                        onPollSelectionText = {
+                            evaluateJavascript("(function(){ var s = window.getSelection(); return s ? s.toString() : ''; })()") { raw ->
+                                val cleaned = raw?.trim()?.removeSurrounding("\"")?.replace("\\n", "\n")?.trim().orEmpty()
+                                if (cleaned.isNotBlank()) {
+                                    host.lastSelectedText = cleaned
+                                    onSelectionChanged(cleaned)
+                                }
+                            }
+                        }
+
+                        val gestureDetector = GestureDetector(
+                            ctx,
+                            object : GestureDetector.SimpleOnGestureListener() {
+                                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                                    if (isSelectionModeActive) return false
+                                    val hit = hitTestResult
+                                    if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                                        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                                    ) {
+                                        return false
+                                    }
+                                    val w = width.coerceAtLeast(1)
+                                    val xRatio = e.x / w.toFloat()
+                                    val zone = latestTapFrac.value
+                                    when {
+                                        latestTapTurn.value && xRatio < zone -> latestOnLeft.value.invoke()
+                                        latestTapTurn.value && xRatio > (1f - zone) -> latestOnRight.value.invoke()
+                                        else -> latestOnCenter.value.invoke()
+                                    }
+                                    return true
+                                }
+
+                                override fun onFling(
+                                    e1: MotionEvent?,
+                                    e2: MotionEvent,
+                                    velocityX: Float,
+                                    velocityY: Float
+                                ): Boolean {
+                                    if (!latestSwipeTurn.value || isSelectionModeActive || e1 == null) return false
+                                    val dx = e2.x - e1.x
+                                    val dy = e2.y - e1.y
+                                    val distThreshold = latestSwipeThreshold.value
+                                    val minVel = latestFlingVelocity.value
+                                    if (latestDirection.value == PageDirection.HORIZONTAL) {
+                                        if (abs(dx) > abs(dy) && (abs(dx) > distThreshold || abs(velocityX) > minVel)) {
+                                            if (dx < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
+                                            return true
+                                        }
+                                    } else if (latestDisplayMode.value == RflDisplayMode.PAGE) {
+                                        if (abs(dy) > abs(dx) && (abs(dy) > distThreshold || abs(velocityY) > minVel)) {
+                                            if (dy < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
+                                            return true
+                                        }
+                                    }
+                                    return false
+                                }
+                            }
+                        )
+
+                        setOnTouchListener { _, event ->
+                            gestureDetector.onTouchEvent(event)
+                            false
+                        }
+
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val u = request?.url ?: return null
+                                return assetLoader.shouldInterceptRequest(u)
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                view?.evaluateJavascript("if(window.krazyMeasure){ window.krazyMeasure(); }", null)
+                            }
+
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val url = request?.url?.toString() ?: return true
+                                if (url.startsWith("http://") || url.startsWith("https://")) {
+                                    if (!url.startsWith("https://appassets.androidplatform.net/")) {
+                                        BrowserBridge.openExternalUrl(context, url)
+                                    }
+                                }
+                                return true
+                            }
+                        }
+
+                        host.webViewRef = this
+                    }
+                },
+                update = { wv ->
+                    wv.settings.javaScriptEnabled = true
+                    val tagKey = "${locator.chapterIndex}:${html.hashCode()}:${html.length}"
+                    if (html.isNotBlank() && wv.tag != tagKey) {
+                        wv.tag = tagKey
+                        wv.loadDataWithBaseURL(
+                            "https://appassets.androidplatform.net/book/",
+                            html,
+                            "text/html",
+                            "UTF-8",
+                            null
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        if (effectiveAnim == PageTurnAnimation.CURL && curlBitmap != null) {
+            PageTurnWrinkleGLView(
+                bitmap = curlBitmap,
+                turnDirection = host.lastTurnDirection,
+                enableWrinkleMesh = animationSettings.enableWrinkleMesh,
+                meshPoints = animationSettings.meshPoints,
+                durationMs = animationSettings.durationMs,
+                tintColor = if (librarySettings.bgMode == LibraryBgMode.IMAGE_ADAPTIVE) surfaceColor else Color.White,
+                onAnimationFinished = { host.clearCurlSnapshot() },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+fun FxlViewerSurface(
+    host: FxlViewerHost,
+    pdfSettings: PdfSettings,
+    djvuSettings: DjvuSettings,
+    xpsSettings: XpsSettings,
+    svgSettings: SvgSettings,
+    animationSettings: AnimationSettings,
+    tapToTurnPages: Boolean,
+    swipeToTurnPages: Boolean,
+    toolbarSettings: ToolbarSettings = ToolbarSettings(),
+    onTapLeft: () -> Unit,
+    onTapCenter: () -> Unit,
+    onTapRight: () -> Unit
+) {
+    val locator by host.locatorFlow.collectAsState()
+    val turnEpoch by host.turnEpoch.collectAsState()
+    val curlBitmap by host.curlSnapshot.collectAsState()
+    val totalPages = host.engine?.pageCount ?: 1
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { toolbarSettings.swipeThresholdDp.coerceIn(24f, 160f).dp.toPx() }
+    val tapFrac = toolbarSettings.tapZoneWidthFraction.coerceIn(0.15f, 0.40f)
+    val themeSurface = MaterialTheme.colorScheme.surface
+
+    val direction = when (host.format) {
+        BookFormat.PDF -> pdfSettings.direction
+        BookFormat.DJVU -> djvuSettings.direction
+        BookFormat.XPS -> xpsSettings.direction
+        BookFormat.SVG -> svgSettings.direction
+        else -> PageDirection.HORIZONTAL
+    }
+    val zoomLock = when (host.format) {
+        BookFormat.PDF -> pdfSettings.zoomLock
+        BookFormat.DJVU -> djvuSettings.zoomLock
+        BookFormat.XPS -> xpsSettings.zoomLock
+        BookFormat.SVG -> svgSettings.zoomLock
+        else -> false
+    }
+    val highRes = when (host.format) {
+        BookFormat.PDF -> pdfSettings.highResRendering
+        BookFormat.XPS -> xpsSettings.highResRendering
+        else -> false
+    }
+    val invertNight = when (host.format) {
+        BookFormat.PDF -> pdfSettings.invertRasterInNightMode
+        BookFormat.DJVU -> djvuSettings.invertRasterInNightMode
+        BookFormat.XPS -> xpsSettings.invertRasterInNightMode
+        BookFormat.SVG -> svgSettings.invertRasterInNightMode
+        else -> false
+    }
+    val tintWithTheme = when (host.format) {
+        BookFormat.PDF -> pdfSettings.tintWithTheme
+        BookFormat.DJVU -> djvuSettings.tintWithTheme
+        BookFormat.XPS -> xpsSettings.tintWithTheme
+        BookFormat.SVG -> svgSettings.tintWithTheme
+        else -> true
+    }
+    val twoPage = host.isTwoPage()
+    val skipCover = host.isSkipCover()
+
+    val pageColorFilter: ColorFilter? = remember(tintWithTheme, invertNight, themeSurface) {
+        if (!tintWithTheme) null
+        else if (invertNight) ColorFilter.tint(themeSurface.copy(alpha = 0.85f), BlendMode.Screen)
+        else ColorFilter.tint(themeSurface.copy(alpha = 0.92f), BlendMode.Multiply)
+    }
+
+    var scale by remember(zoomLock) { mutableFloatStateOf(1f) }
+    var offset by remember(zoomLock) { mutableStateOf(Offset.Zero) }
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+        if (!zoomLock) {
+            scale = (scale * zoomChange).coerceIn(1f, 4f)
+            offset = if (scale > 1.05f) offset + panChange else Offset.Zero
+        }
+    }
+
+    val animProgress = remember { Animatable(1f) }
+    LaunchedEffect(turnEpoch) {
+        if (turnEpoch > 0 &&
+            animationSettings.pageTurnAnimation != PageTurnAnimation.NONE &&
+            animationSettings.pageTurnAnimation != PageTurnAnimation.CURL
+        ) {
+            animProgress.snapTo(0f)
+            animProgress.animateTo(1f, tween(animationSettings.durationMs.coerceIn(150, 600)))
+        } else {
+            animProgress.snapTo(1f)
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                when {
+                    invertNight -> Color(0xFF0B0F17)
+                    tintWithTheme -> themeSurface
+                    else -> Color(0xFF1E293B)
+                }
+            )
+            .pointerInput(tapToTurnPages, tapFrac, zoomLock) {
+                detectTapGestures { tap ->
+                    val xRatio = tap.x / size.width
+                    when {
+                        tapToTurnPages && xRatio < tapFrac -> onTapLeft()
+                        tapToTurnPages && xRatio > (1f - tapFrac) -> onTapRight()
+                        else -> onTapCenter()
+                    }
+                }
+            }
+            .pointerInput(swipeToTurnPages, swipeThresholdPx, direction, zoomLock, scale) {
+                if (swipeToTurnPages && scale <= 1.05f) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lastPos = down.position
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            val delta = change.position - lastPos
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            lastPos = change.position
+                        }
+                        if (direction == PageDirection.HORIZONTAL) {
+                            if (abs(totalDx) > abs(totalDy) && abs(totalDx) > swipeThresholdPx) {
+                                if (totalDx < 0f) onTapRight() else onTapLeft()
+                            }
+                        } else {
+                            if (abs(totalDy) > abs(totalDx) && abs(totalDy) > swipeThresholdPx) {
+                                if (totalDy < 0f) onTapRight() else onTapLeft()
+                            }
+                        }
+                    }
+                }
+            }
+            .then(if (!zoomLock) Modifier.transformable(transformState) else Modifier)
+    ) {
+        val targetW = constraints.maxWidth.coerceAtLeast(720)
+        val idx = locator.pageIndex
+        var leftBmp by remember(idx, highRes, invertNight) { mutableStateOf<Bitmap?>(null) }
+        var rightBmp by remember(idx, twoPage, highRes, invertNight) { mutableStateOf<Bitmap?>(null) }
+
+        DisposableEffect(host) {
+            host.snapshotRequester = { leftBmp?.copy(Bitmap.Config.ARGB_8888, false) }
+            onDispose { host.snapshotRequester = null }
+        }
+
+        LaunchedEffect(idx, twoPage, skipCover, highRes, invertNight) {
+            leftBmp = host.engine?.renderPage(idx, if (twoPage) targetW / 2 else targetW, highRes, invertNight)
+            val showSecond = twoPage && !(skipCover && idx == 0) && idx + 1 < totalPages
+            rightBmp = if (showSecond) {
+                host.engine?.renderPage(idx + 1, targetW / 2, highRes, invertNight)
+            } else null
+        }
+
+        val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
+        val p = animProgress.value
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x + if (animationSettings.pageTurnAnimation == PageTurnAnimation.SLIDE) {
+                        turnDir * (1f - p) * size.width * 0.35f
+                    } else 0f
+                    translationY = offset.y
+                    alpha = if (animationSettings.pageTurnAnimation == PageTurnAnimation.FADE) 0.25f + 0.75f * p else 1f
+                },
+            horizontalArrangement = Arrangement.spacedBy(0.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val bmp1 = leftBmp
+            if (bmp1 == null) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            } else {
+                Image(
+                    bitmap = bmp1.asImageBitmap(),
+                    contentDescription = "Page ${idx + 1}",
+                    contentScale = ContentScale.Fit,
+                    colorFilter = pageColorFilter,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+                rightBmp?.let { bmp2 ->
+                    Image(
+                        bitmap = bmp2.asImageBitmap(),
+                        contentDescription = "Page ${idx + 2}",
+                        contentScale = ContentScale.Fit,
+                        colorFilter = pageColorFilter,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+            }
+        }
+
+        if (animationSettings.pageTurnAnimation == PageTurnAnimation.CURL && curlBitmap != null) {
+            PageTurnWrinkleGLView(
+                bitmap = curlBitmap,
+                turnDirection = host.lastTurnDirection,
+                enableWrinkleMesh = animationSettings.enableWrinkleMesh,
+                meshPoints = animationSettings.meshPoints,
+                durationMs = animationSettings.durationMs,
+                tintColor = if (tintWithTheme) themeSurface else Color.White,
+                onAnimationFinished = { host.clearCurlSnapshot() },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+fun AudioViewerSurface(
+    host: AudioViewerHost,
+    uriString: String,
+    cacheKey: String,
+    audioSettings: AudioSettings,
+    onTapCenter: () -> Unit
+) {
+    val audioState by AudioPlayerController.state.collectAsState()
+    val meta by host.metadataFlow.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .pointerInput(Unit) { detectTapGestures { onTapCenter() } }
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        CoverImage(
+            uriString = uriString,
+            format = BookFormat.AUDIO,
+            cacheKey = cacheKey,
+            contentDescription = meta.title,
+            modifier = Modifier.width(200.dp)
+        )
+        Spacer(Modifier.height(20.dp))
+        Text(audioState.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        if (audioState.author.isNotBlank()) {
+            Text(audioState.author, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (audioState.isStreaming) {
+            Text(
+                "Streaming via Media3 (Retry/Resume Enabled)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        audioState.errorMessage?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
+        Spacer(Modifier.height(20.dp))
+        val dur = audioState.durationMs.coerceAtLeast(1L).toFloat()
+        Slider(
+            value = (audioState.positionMs / dur).coerceIn(0f, 1f),
+            onValueChange = { frac -> AudioPlayerController.seekTo((frac * dur).toLong()) },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(formatMs(audioState.positionMs), style = MaterialTheme.typography.labelMedium)
+            Text(formatMs(audioState.durationMs), style = MaterialTheme.typography.labelMedium)
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(onClick = {
+                AudioPlayerController.skip(audioSettings.skipUnit, forward = false, settings = audioSettings)
+            }) {
+                Icon(Icons.Default.FastRewind, contentDescription = "Revert ${audioSettings.skipUnit.name}")
+            }
+            Button(
+                onClick = { AudioPlayerController.togglePlayPause() },
+                modifier = Modifier.size(64.dp),
+                shape = RoundedCornerShape(32.dp)
+            ) {
+                Icon(
+                    if (audioState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = "Play or Pause"
+                )
+            }
+            OutlinedButton(onClick = {
+                AudioPlayerController.skip(audioSettings.skipUnit, forward = true, settings = audioSettings)
+            }) {
+                Icon(Icons.Default.FastForward, contentDescription = "Skip ${audioSettings.skipUnit.name}")
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Skip Unit: ${audioSettings.skipUnit.name} • Speed: ${String.format("%.2fx", audioState.speed)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+private fun formatMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val min = totalSec / 60
+    val sec = totalSec % 60
+    return "%02d:%02d".format(min, sec)
+}
