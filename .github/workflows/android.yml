@@ -17,6 +17,7 @@ jobs:
           java-version: '17'   # match the project's JDK requirement
 
       - uses: android-actions/setup-android@v3
+        with: packages: platform-tools platforms;android-36 build-tools;35.0.0
 
       - name: Install NDK and CMake from build.gradle
         run: |
