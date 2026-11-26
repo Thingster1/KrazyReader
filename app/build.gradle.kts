@@ -97,6 +97,28 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+// Configuration-cache safe: the task captures only plain strings, not script objects.
+val ensureDebugKeystore = tasks.register<Exec>("ensureDebugKeystore") {
+  val ksPath = rootProject.file("debug.keystore").absolutePath
+  val keytool = "${System.getProperty("java.home")}/bin/keytool"
+  onlyIf { !File(ksPath).exists() }
+  commandLine(
+    keytool,
+    "-genkeypair",
+    "-keystore", ksPath,
+    "-storepass", "android",
+    "-alias", "androiddebugkey",
+    "-keypass", "android",
+    "-keyalg", "RSA",
+    "-keysize", "2048",
+    "-validity", "10000",
+    "-dname", "CN=Android Debug,O=Android,C=US"
+  )
+}
+tasks.matching { it.name == "validateSigningDebug" }.configureEach {
+  dependsOn(ensureDebugKeystore)
+}
+
 configurations.all {
   exclude(group = "org.apache.commons", module = "commons-compress")
 }
