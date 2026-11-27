@@ -48,6 +48,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
@@ -114,6 +115,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
 import krazy.books.reader.KrazyApplication
 import krazy.books.reader.R
 import krazy.books.reader.data.db.BookEntity
@@ -145,6 +147,7 @@ import krazy.books.reader.ui.reader.KmcBottomSheet
 import krazy.books.reader.ui.reader.ReaderActivity
 import krazy.books.reader.ui.theme.KrazyTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -213,6 +216,7 @@ class LibraryActivity : FragmentActivity() {
             var showThemePanel by remember { mutableStateOf(false) }
             var showCompanion by remember { mutableStateOf(false) }
             var showKmcSheet by remember { mutableStateOf(false) }
+            var showDictionaryDialog by remember { mutableStateOf(false) }
             var showFabQuickMenu by remember { mutableStateOf(false) }
             var walkerRequest by remember { mutableStateOf<StorageWalkerMode?>(null) }
             var walkerPurpose by remember { mutableStateOf("") } // "book", "folder", "kmc", "fonts", "sdr_import", "sdr_export"
@@ -220,6 +224,31 @@ class LibraryActivity : FragmentActivity() {
             var showArrangeSortMenu by remember { mutableStateOf(false) }
             var arrangeEditLevel by remember { mutableIntStateOf(1) } // 1 = Parent, 2 = Child
             var newCollectionName by remember { mutableStateOf("") }
+
+            val pickMultipleDictionariesLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenMultipleDocuments()
+            ) { uris ->
+                if (uris.isNotEmpty()) {
+                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                        for (uri in uris) {
+                            runCatching {
+                                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            var name = "dictionary"
+                            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (nameIndex != -1 && cursor.moveToFirst()) {
+                                    name = cursor.getString(nameIndex) ?: "dictionary"
+                                }
+                            }
+                            if (name == "dictionary" && uri.lastPathSegment != null) {
+                                name = Uri.parse(uri.lastPathSegment).lastPathSegment ?: "dictionary"
+                            }
+                            app.dictionaryEngine.importDictionaryUri(uri, name)
+                        }
+                    }
+                }
+            }
 
             val lifecycleOwner = LocalLifecycleOwner.current
             var hasAllFilesAccess by remember { mutableStateOf(AppPermissions.hasAllFilesAccess(this@LibraryActivity)) }
@@ -1148,6 +1177,16 @@ class LibraryActivity : FragmentActivity() {
                             )
                         }
 
+                        if (showDictionaryDialog) {
+                            DictionaryManagementDialog(
+                                app = app,
+                                onDismiss = { showDictionaryDialog = false },
+                                onAddMore = {
+                                    pickMultipleDictionariesLauncher.launch(arrayOf("*/*"))
+                                }
+                            )
+                        }
+
                         // Full-screen Custom Storage File & Folder Walker
                         walkerRequest?.let { mode ->
                             val title = when (walkerPurpose) {
@@ -1650,3 +1689,64 @@ private fun EmptyLibraryState(
         }
     }
 }
+
+@Composable
+private fun DictionaryManagementDialog(
+    app: KrazyApplication,
+    onDismiss: () -> Unit,
+    onAddMore: () -> Unit
+) {
+    val dictionaries by app.dictionaryEngine.loadedDictionaries.collectAsState()
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Dictionaries", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                Button(
+                    onClick = onAddMore,
+                    modifier = Modifier.testTag("dictionary_add_more_button")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add More")
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (dictionaries.isEmpty()) {
+                    Text("No dictionaries loaded. Tap Add More to import StarDict, slob, MDict, or Babylon dictionary files.", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    dictionaries.forEach { dict ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(dict.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    Text("${dict.entryCount} entries", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
+}
+

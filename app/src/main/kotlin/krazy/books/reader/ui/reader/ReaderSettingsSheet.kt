@@ -117,7 +117,6 @@ fun ReaderSettingsSheet(
     librarySettings: LibrarySettings,
     onSettingsApplied: () -> Unit,
     onTriggerPdfReflow: () -> Unit,
-    onImportDictionary: () -> Unit,
     onPickFontsFolder: () -> Unit,
     onImportWallpaper: () -> Unit,
     onApplyWallpaperPreset: (WallpaperPreset, WallpaperApplyAction) -> Unit,
@@ -247,8 +246,7 @@ fun ReaderSettingsSheet(
                     )
                     SettingsFragmentTab.SECURITY -> SecuritySettingsFragment(
                         security = securitySettings,
-                        onUpdate = { t -> scope.launch { settingsRepo.updateSecuritySettings(t); onSettingsApplied() } },
-                        onImportDictionary = onImportDictionary
+                        onUpdate = { t -> scope.launch { settingsRepo.updateSecuritySettings(t); onSettingsApplied() } }
                     )
                 }
             }
@@ -971,8 +969,7 @@ private fun AudioSettingsFragment(
 @Composable
 private fun SecuritySettingsFragment(
     security: SecuritySettings,
-    onUpdate: ((SecuritySettings) -> SecuritySettings) -> Unit,
-    onImportDictionary: () -> Unit
+    onUpdate: ((SecuritySettings) -> SecuritySettings) -> Unit
 ) {
     var newPin by remember { mutableStateOf("") }
     var genLength by remember { mutableIntStateOf(24) }
@@ -988,6 +985,22 @@ private fun SecuritySettingsFragment(
 
     HorizontalDivider()
     Text("Startup Password (Argon2id)", style = MaterialTheme.typography.titleSmall)
+
+    if (security.passwordEnabled) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Status: Startup Password Active (Argon2id secured)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("To change your password, enter a new password below and click Update. To remove security entirely, click Disable.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    } else {
+        Text("Status: No startup password set. App is open without lock prompt.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -996,7 +1009,7 @@ private fun SecuritySettingsFragment(
         OutlinedTextField(
             value = newPin,
             onValueChange = { newPin = it },
-            label = { Text("Password") },
+            label = { Text(if (security.passwordEnabled) "New Password" else "Password") },
             singleLine = true,
             modifier = Modifier
                 .weight(1f)
@@ -1041,11 +1054,11 @@ private fun SecuritySettingsFragment(
                         )
                     }
                     newPin = ""
-                    statusMsg = "Password hash saved (Argon2id)"
+                    statusMsg = "Password hash saved & active (Argon2id)"
                 }
             }
         ) {
-            Text("Enable Lock")
+            Text(if (security.passwordEnabled) "Update Password" else "Enable Lock")
         }
         if (security.passwordEnabled) {
             OutlinedButton(onClick = {
@@ -1057,12 +1070,6 @@ private fun SecuritySettingsFragment(
         }
     }
     statusMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
-
-    HorizontalDivider()
-    Text("Dictionaries (StarDict, slob, MDict, Babylon)", style = MaterialTheme.typography.titleSmall)
-    OutlinedButton(onClick = onImportDictionary, modifier = Modifier.fillMaxWidth()) {
-        Text("Import Dictionary File (.ifo/.idx/.dict/.slob/.mdx/.bgl)")
-    }
 }
 
 @Composable
