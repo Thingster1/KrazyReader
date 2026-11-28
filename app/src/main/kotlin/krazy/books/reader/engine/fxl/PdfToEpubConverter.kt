@@ -137,29 +137,25 @@ object PdfToEpubConverter {
         author: String,
         chapters: List<Pair<String, String>>
     ) {
-        val items = mutableListOf<SevenZipOutputItem>()
-        items.add(SevenZipOutputItem("mimetype", "application/epub+zip".toByteArray(Charsets.US_ASCII)))
-        items.add(
-            SevenZipOutputItem(
-                "META-INF/container.xml",
-                """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-                  <rootfiles>
-                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-                  </rootfiles>
-                </container>
-                """.trimIndent().toByteArray(Charsets.UTF_8)
-            )
-        )
+        val mimeBytes = "application/epub+zip".toByteArray(Charsets.US_ASCII)
+        val containerBytes = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles>
+                <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+              </rootfiles>
+            </container>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
 
         val manifestItems = StringBuilder()
         val spineItems = StringBuilder()
         val navPoints = StringBuilder()
 
+        val chapterEntries = mutableListOf<Triple<String, ByteArray, String>>()
         chapters.forEachIndexed { idx, (chTitle, chHtml) ->
             val fileName = "chapter_$idx.xhtml"
-            items.add(SevenZipOutputItem("OEBPS/$fileName", chHtml.toByteArray(Charsets.UTF_8)))
+            val htmlBytes = chHtml.toByteArray(Charsets.UTF_8)
+            chapterEntries.add(Triple("OEBPS/$fileName", htmlBytes, chTitle))
 
             manifestItems.append("""<item id="ch_$idx" href="$fileName" media-type="application/xhtml+xml"/>""").append('\n')
             spineItems.append("""<itemref idref="ch_$idx"/>""").append('\n')
@@ -173,41 +169,68 @@ object PdfToEpubConverter {
             ).append('\n')
         }
 
-        items.add(
-            SevenZipOutputItem(
-                "OEBPS/toc.ncx",
-                """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
-                  <head><meta name="dtb:uid" content="krazy-reflow"/></head>
-                  <docTitle><text>${HtmlSplitter.escapeHtml(title)}</text></docTitle>
-                  <navMap>$navPoints</navMap>
-                </ncx>
-                """.trimIndent().toByteArray(Charsets.UTF_8)
-            )
-        )
-        items.add(
-            SevenZipOutputItem(
-                "OEBPS/content.opf",
-                """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
-                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-                    <dc:title>${HtmlSplitter.escapeHtml(title)}</dc:title>
-                    <dc:creator>${HtmlSplitter.escapeHtml(author)}</dc:creator>
-                    <dc:identifier id="uid">krazy-reflow</dc:identifier>
-                  </metadata>
-                  <manifest>
-                    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
-                    $manifestItems
-                  </manifest>
-                  <spine toc="ncx">
-                    $spineItems
-                  </spine>
-                </package>
-                """.trimIndent().toByteArray(Charsets.UTF_8)
-            )
-        )
-        SevenZipArchives.writeZip(outFile, items)
+        val ncxBytes = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+              <head><meta name="dtb:uid" content="krazy-reflow"/></head>
+              <docTitle><text>${HtmlSplitter.escapeHtml(title)}</text></docTitle>
+              <navMap>$navPoints</navMap>
+            </ncx>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val opfBytes = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="uid" version="2.0">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>${HtmlSplitter.escapeHtml(title)}</dc:title>
+                <dc:creator>${HtmlSplitter.escapeHtml(author)}</dc:creator>
+                <dc:identifier id="uid">krazy-reflow</dc:identifier>
+              </metadata>
+              <manifest>
+                <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+                $manifestItems
+              </manifest>
+              <spine toc="ncx">
+                $spineItems
+              </spine>
+            </package>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        java.io.FileOutputStream(outFile).use { fos ->
+            java.util.zip.ZipOutputStream(fos).use { zos ->
+                val mimeEntry = java.util.zip.ZipEntry("mimetype").apply {
+                    method = java.util.zip.ZipEntry.STORED
+                    size = mimeBytes.size.toLong()
+                    compressedSize = mimeBytes.size.toLong()
+                    val crc = java.util.zip.CRC32().apply { update(mimeBytes) }
+                    setCrc(crc.value)
+                }
+                zos.putNextEntry(mimeEntry)
+                zos.write(mimeBytes)
+                zos.closeEntry()
+
+                val containerEntry = java.util.zip.ZipEntry("META-INF/container.xml")
+                zos.putNextEntry(containerEntry)
+                zos.write(containerBytes)
+                zos.closeEntry()
+
+                for ((path, bytes, _) in chapterEntries) {
+                    val entry = java.util.zip.ZipEntry(path)
+                    zos.putNextEntry(entry)
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+
+                val ncxEntry = java.util.zip.ZipEntry("OEBPS/toc.ncx")
+                zos.putNextEntry(ncxEntry)
+                zos.write(ncxBytes)
+                zos.closeEntry()
+
+                val opfEntry = java.util.zip.ZipEntry("OEBPS/content.opf")
+                zos.putNextEntry(opfEntry)
+                zos.write(opfBytes)
+                zos.closeEntry()
+            }
+        }
     }
 }
