@@ -41,7 +41,7 @@ object LibraryMetadataExtractor {
             when (format) {
                 BookFormat.EPUB -> extractEpubMetadata(context, uri, fallbackTitle)
                 BookFormat.MOBI -> {
-                    val m = MobiParser.extractMetadataOnly(context.contentResolver, uri, fallbackTitle).metadata
+                    val m = MobiParser.extractMetadataOnly(context.contentResolver, uri, fallbackTitle, context.cacheDir).metadata
                     ExtractedLibraryMetadata(
                         title = m.title.ifBlank { fallbackTitle },
                         author = m.author.ifBlank { "Unknown Author" },

@@ -63,17 +63,32 @@ class SeekableFdChannel private constructor(
 }
 
 object BoundedStreams {
-    const val DEFAULT_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+    const val DEFAULT_MAX_ENTRY_BYTES = Int.MAX_VALUE
+
+    fun readUnboundedBytes(input: InputStream, initialCapacity: Int = 64 * 1024): ByteArray {
+        val out = ByteArrayOutputStream(initialCapacity.coerceAtLeast(16 * 1024))
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
 
     fun readBoundedBytes(input: InputStream, maxBytes: Int = DEFAULT_MAX_ENTRY_BYTES): ByteArray {
+        if (maxBytes <= 0 || maxBytes == Int.MAX_VALUE) {
+            return readUnboundedBytes(input)
+        }
         val out = ByteArrayOutputStream()
-        val buf = ByteArray(16 * 1024)
-        var total = 0
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        val limit = maxBytes.toLong()
         while (true) {
             val read = input.read(buf)
             if (read <= 0) break
             total += read
-            if (total > maxBytes) {
+            if (total > limit) {
                 throw ReaderException.OversizeOrTimeout("Entry exceeded $maxBytes byte safety limit")
             }
             out.write(buf, 0, read)

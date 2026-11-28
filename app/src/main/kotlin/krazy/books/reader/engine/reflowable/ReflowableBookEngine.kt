@@ -7,14 +7,12 @@ import android.webkit.WebResourceResponse
 import androidx.documentfile.provider.DocumentFile
 import androidx.webkit.WebViewAssetLoader
 import krazy.books.reader.R
-import krazy.books.reader.engine.common.BoundedStreams
 import krazy.books.reader.engine.common.SevenZipArchive
 import krazy.books.reader.engine.common.SevenZipArchives
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.HyphenationMode
 import krazy.books.reader.model.Locator
-import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.ReaderException
 import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.RflFontFace
@@ -34,8 +32,12 @@ import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
+import java.net.URLDecoder
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
 
 data class SpineChapter(
     val index: Int,
@@ -53,17 +55,19 @@ data class CustomFontEntry(
 
 /**
  * Unified ReflowableViewer Engine (VIEWREFLOWABLE):
- * - Lazy streaming EPUB spine via 7-Zip-JBinding + byte-threshold + H1 splitting
- * - MOBI, CHM, FB2, DOCX, HTML, MHTML, XHTML, RTF, MD (Flexmark), CSV, ODT, FODT
+ * - Lazy streaming EPUB spine via 7-Zip-JBinding (no chapter size limit, no byte splitting)
+ * - MOBI, CHM, FB2, DOCX, HTML, MHTML, XHTML, RTF, MD, CSV, ODT, FODT
  * - Fonts Folder discovery & direct disk / DocumentFile serving (TTF/OTF/TTC/OTC/WOFF/WOFF2/EOT)
- * - Strict CSS multi-column horizontal pagination (#kb-clip / #kb-flow) respecting margins
- * - Configurable CSS hyphenation & document.fonts.ready recalculation
+ * - CSS multi-column horizontal pagination (#kb-clip / #kb-flow) with explicit px layout (paginator-inline geometry),
+ *   retry on zero-size, and scrolled fallback if columns never form
+ * - PAGE display mode is always horizontal pagination
+ * - Configurable CSS hyphenation, anchor/progress seeking, and document.fonts recalculation
  */
 class ReflowableBookEngine(
     private val context: Context,
     private val uri: Uri,
     private val format: BookFormat,
-    private val byteThresholdKb: Int
+    @Suppress("unused") private val byteThresholdKb: Int = 0 // kept for call-site compatibility; size limit removed
 ) : Closeable {
 
     private val resolver = context.contentResolver
@@ -74,7 +78,13 @@ class ReflowableBookEngine(
     private var opfBaseDir: String = ""
 
     private val resourceMap = ConcurrentHashMap<String, ByteArray>()
-    private val chapterHtmlCache = LinkedHashMap<Int, String>(4, 0.75f, true)
+    private val mobiResourceFiles = ConcurrentHashMap<String, File>()
+    private val customFontRegistry = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var mobiAssetDir: File? = null
+
+    private val chapterHtmlCache = LinkedHashMap<Int, String>(8, 0.75f, true)
 
     var metadata: BookMetadata = BookMetadata(title = "Book", format = format)
         private set
@@ -98,6 +108,24 @@ class ReflowableBookEngine(
             else -> "truetype"
         }
 
+        private fun normalizeRelativePath(rawPath: String): String {
+            val cleaned = runCatching {
+                URLDecoder.decode(rawPath.substringBefore('#').substringBefore('?'), "UTF-8")
+            }.getOrDefault(rawPath.substringBefore('#').substringBefore('?'))
+                .replace('\\', '/')
+                .trimStart('/')
+
+            val stack = ArrayDeque<String>()
+            for (part in cleaned.split('/')) {
+                when (part) {
+                    "", "." -> Unit
+                    ".." -> if (stack.isNotEmpty()) stack.removeLast()
+                    else -> stack.addLast(part)
+                }
+            }
+            return stack.joinToString("/")
+        }
+
         fun discoverCustomFonts(fontsFolderPath: String): List<CustomFontEntry> =
             discoverCustomFonts(null, fontsFolderPath)
 
@@ -109,7 +137,7 @@ class ReflowableBookEngine(
                 runCatching {
                     val tree = DocumentFile.fromTreeUri(context, Uri.parse(fontsFolderPath))
                     fun walkDoc(node: DocumentFile?, depth: Int) {
-                        if (node == null || depth > 3) return
+                        if (node == null || depth > 5) return
                         if (node.isDirectory) {
                             node.listFiles().forEach { walkDoc(it, depth + 1) }
                         } else if (node.isFile) {
@@ -134,7 +162,7 @@ class ReflowableBookEngine(
             val dir = File(fontsFolderPath.removePrefix("file://"))
             if (!dir.exists() || !dir.isDirectory) return emptyList()
             runCatching {
-                dir.walkTopDown().maxDepth(3).forEach { file ->
+                dir.walkTopDown().maxDepth(5).forEach { file ->
                     if (file.isFile) {
                         val ext = file.extension.lowercase(Locale.ROOT)
                         if (ext in fontExtensions) {
@@ -154,14 +182,17 @@ class ReflowableBookEngine(
     }
 
     suspend fun open(): Pair<BookMetadata, List<TocEntry>> = ioMutex.withLock {
-        val thresholdBytes = byteThresholdKb.coerceAtLeast(32) * 1024
+        // No chapter size limit: converters receive "unlimited" so nothing is split by bytes.
+        val noLimit = Int.MAX_VALUE
         val fallbackName = (uri.lastPathSegment ?: "Book").substringBeforeLast('.')
 
         when (format) {
-            BookFormat.EPUB -> openEpubStreaming(fallbackName, thresholdBytes)
+            BookFormat.EPUB -> openEpubStreaming(fallbackName)
             BookFormat.MOBI -> {
-                val mobi = MobiParser.parseBookChapters(resolver, uri, fallbackName, thresholdBytes)
+                val mobi = MobiParser.parseBookChapters(resolver, uri, fallbackName, noLimit, context.cacheDir)
                 resourceMap.putAll(mobi.images)
+                mobiResourceFiles.putAll(mobi.resourceFiles)
+                mobiAssetDir = mobi.assetDir
                 registerConvertedChapters(mobi.metadata, mobi.htmlChapters)
             }
             BookFormat.CHM -> {
@@ -170,66 +201,70 @@ class ReflowableBookEngine(
             }
             BookFormat.FB2 -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertFb2(it, fallbackName, thresholdBytes)
+                    FormatConverters.convertFb2(it, fallbackName, noLimit)
                 } ?: throw ReaderException.CorruptArchive("Cannot read FB2 stream")
                 resourceMap.putAll(conv.resources)
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.DOCX -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertDocx(it, fallbackName, thresholdBytes, context.cacheDir)
+                    FormatConverters.convertDocx(it, fallbackName, noLimit, context.cacheDir)
                 } ?: throw ReaderException.CorruptArchive("Cannot read DOCX stream")
                 resourceMap.putAll(conv.resources)
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.ODT, BookFormat.FODT -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertOdtOrFodt(it, format == BookFormat.FODT, fallbackName, thresholdBytes, context.cacheDir)
+                    FormatConverters.convertOdtOrFodt(it, format == BookFormat.FODT, fallbackName, noLimit, context.cacheDir)
                 } ?: throw ReaderException.CorruptArchive("Cannot read ODT/FODT stream")
                 resourceMap.putAll(conv.resources)
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.MHTML -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertMhtml(it, fallbackName, thresholdBytes)
+                    FormatConverters.convertMhtml(it, fallbackName, noLimit)
                 } ?: throw ReaderException.CorruptArchive("Cannot read MHTML stream")
                 resourceMap.putAll(conv.resources)
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.RTF -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertRtf(it, fallbackName, thresholdBytes)
+                    FormatConverters.convertRtf(it, fallbackName, noLimit)
                 } ?: throw ReaderException.CorruptArchive("Cannot read RTF stream")
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.MD -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertMarkdown(it, fallbackName, thresholdBytes)
+                    FormatConverters.convertMarkdown(it, fallbackName, noLimit)
                 } ?: throw ReaderException.CorruptArchive("Cannot read Markdown stream")
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.CSV -> {
                 val conv = resolver.openInputStream(uri)?.use {
-                    FormatConverters.convertCsv(it, fallbackName, thresholdBytes)
+                    FormatConverters.convertCsv(it, fallbackName, noLimit)
                 } ?: throw ReaderException.CorruptArchive("Cannot read CSV stream")
                 registerConvertedChapters(conv.metadata, conv.chapters)
             }
             BookFormat.HTML, BookFormat.XHTML -> {
                 val raw = resolver.openInputStream(uri)?.use {
-                    BoundedStreams.readBoundedBytes(it, 16 * 1024 * 1024).toString(Charsets.UTF_8)
+                    it.readBytes().toString(Charsets.UTF_8)
                 } ?: throw ReaderException.CorruptArchive("Cannot read HTML stream")
                 val title = HtmlSplitter.extractXhtmlTitle(raw) ?: fallbackName
-                val split = HtmlSplitter.splitHtmlToChapters(raw, title, thresholdBytes)
+                val split = HtmlSplitter.splitHtmlToChapters(raw, title, noLimit)
                 registerConvertedChapters(BookMetadata(title = title, format = format), split)
             }
             else -> throw ReaderException.UnsupportedFormat("Unsupported reflowable format: $format")
         }
 
-        extractedImages = (resourceMap.keys + epubImageEntries()).distinct().take(120)
+        val mobiImages = mobiResourceFiles.keys.filter { name ->
+            val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg")
+        }
+        extractedImages = (resourceMap.keys + mobiImages + epubImageEntries()).distinct()
         metadata to tocEntries
     }
 
-    private fun openEpubStreaming(fallbackName: String, thresholdBytes: Int) {
+    private fun openEpubStreaming(fallbackName: String) {
         val zf = SevenZipArchives.open(context, uri, context.cacheDir, "epub_")
         epubArchive = zf
 
@@ -237,7 +272,7 @@ class ReflowableBookEngine(
             ?: throw ReaderException.CorruptArchive("EPUB missing META-INF/container.xml")
         val opfPath = parseContainerOpfPath(containerBytes)
             ?: throw ReaderException.CorruptArchive("EPUB missing rootfile OPF path")
-        opfBaseDir = opfPath.substringBeforeLast('/', "")
+        opfBaseDir = normalizeRelativePath(opfPath).substringBeforeLast('/', "")
         val opfBytes = readZipEntry(zf, opfPath)
             ?: throw ReaderException.CorruptArchive("EPUB OPF not found: $opfPath")
 
@@ -250,57 +285,30 @@ class ReflowableBookEngine(
             readZipEntry(zf, fullNavPath)?.let { parseOutlineTitles(it) }
         }.orEmpty()
 
+        // One spine item = one chapter. Never split, so the original file (head, body attrs, links) loads untouched.
         parsed.spineHrefs.forEachIndexed { spineIdx, href ->
             val fullPath = resolveOpfPath(href)
             val uncompressedSize = zf.find(fullPath)?.size ?: 0L
-
-            if (uncompressedSize > thresholdBytes || parsed.spineHrefs.size == 1) {
-                val rawHtml = readZipEntry(zf, fullPath)?.toString(Charsets.UTF_8).orEmpty()
-                val baseTitle = outlineTitles[href] ?: HtmlSplitter.extractXhtmlTitle(rawHtml) ?: "Section ${spineIdx + 1}"
-                val split = HtmlSplitter.splitHtmlToChapters(rawHtml, baseTitle, thresholdBytes)
-                split.forEachIndexed { partIdx, (partTitle, partHtml) ->
-                    val chIdx = spineChapters.size
-                    spineChapters.add(
-                        SpineChapter(
-                            index = chIdx,
-                            title = partTitle,
-                            assetPath = fullPath,
-                            inlineHtml = partHtml,
-                            estimatedWords = countWords(partHtml)
-                        )
-                    )
-                    builtToc.add(
-                        TocEntry(
-                            id = "ch_$chIdx",
-                            title = partTitle,
-                            locator = Locator(chapterIndex = chIdx, chapterTitle = partTitle),
-                            level = if (partIdx == 0) 0 else 1,
-                            estimatedPages = maxOf(1, countWords(partHtml) / 280)
-                        )
-                    )
-                }
-            } else {
-                val titleFromOutline = outlineTitles[href]
-                val previewTitle = titleFromOutline ?: peekChapterTitle(zf, fullPath) ?: "Chapter ${spineIdx + 1}"
-                val chIdx = spineChapters.size
-                spineChapters.add(
-                    SpineChapter(
-                        index = chIdx,
-                        title = previewTitle,
-                        assetPath = fullPath,
-                        inlineHtml = null,
-                        estimatedWords = ((uncompressedSize / 8L).toInt()).coerceAtLeast(120)
-                    )
+            val titleFromOutline = outlineTitles[href] ?: outlineTitles[normalizeRelativePath(href)]
+            val previewTitle = titleFromOutline ?: peekChapterTitle(zf, fullPath) ?: "Chapter ${spineIdx + 1}"
+            val chIdx = spineChapters.size
+            spineChapters.add(
+                SpineChapter(
+                    index = chIdx,
+                    title = previewTitle,
+                    assetPath = fullPath,
+                    inlineHtml = null,
+                    estimatedWords = ((uncompressedSize / 8L).toInt()).coerceAtLeast(120)
                 )
-                builtToc.add(
-                    TocEntry(
-                        id = "ch_$chIdx",
-                        title = previewTitle,
-                        locator = Locator(chapterIndex = chIdx, chapterTitle = previewTitle),
-                        estimatedPages = maxOf(1, ((uncompressedSize / 2000L).toInt()).coerceAtLeast(1))
-                    )
+            )
+            builtToc.add(
+                TocEntry(
+                    id = "ch_$chIdx",
+                    title = previewTitle,
+                    locator = Locator(chapterIndex = chIdx, chapterTitle = previewTitle),
+                    estimatedPages = max(1, ((uncompressedSize / 2000L).toInt()).coerceAtLeast(1))
                 )
-            }
+            )
         }
 
         if (spineChapters.isEmpty()) {
@@ -329,7 +337,7 @@ class ReflowableBookEngine(
                 id = "ch_${ch.index}",
                 title = ch.title,
                 locator = Locator(chapterIndex = ch.index, chapterTitle = ch.title),
-                estimatedPages = maxOf(1, ch.estimatedWords / 280)
+                estimatedPages = max(1, ch.estimatedWords / 280)
             )
         }
         metadata = meta.copy(totalChapters = spine.size)
@@ -353,7 +361,7 @@ class ReflowableBookEngine(
                     else ""
                 }
                 chapterHtmlCache[chapterIndex] = loaded
-                if (chapterHtmlCache.size > 4) {
+                if (chapterHtmlCache.size > 8) {
                     val oldest = chapterHtmlCache.keys.first()
                     chapterHtmlCache.remove(oldest)
                 }
@@ -436,20 +444,25 @@ class ReflowableBookEngine(
 
         val fontFace = settings.fontFace.effective()
         val customPath = settings.customFontPath
+        val useCustomFont = fontFace == RflFontFace.CUSTOM_FOLDER && customPath.isNotBlank()
         val fontFaceCss = when {
-            fontFace == RflFontFace.CUSTOM_FOLDER && customPath.isNotBlank() -> {
+            useCustomFont -> {
                 val fName = if (customPath.startsWith("content://")) {
                     DocumentFile.fromSingleUri(context, Uri.parse(customPath))?.name ?: "custom.ttf"
                 } else {
-                    File(customPath).name
+                    File(customPath.removePrefix("file://")).name
                 }
                 val ext = fName.substringAfterLast('.', "ttf").lowercase(Locale.ROOT)
-                val cssFmt = formatCssForExtension(ext)
-                activeCustomFontPath = customPath
+                    .filter { it.isLetterOrDigit() }
+                    .ifBlank { "ttf" }
+                // ASCII-safe key: the asset loader hands the handler a DECODED path, so an encoded name never matched.
+                val fontKey = Integer.toHexString(customPath.hashCode()) + "." + ext
+                customFontRegistry[fontKey] = customPath
+                // No format() hint on purpose: an unsupported hint (e.g. 'collection') makes Chromium skip the source.
                 """
                 @font-face {
                     font-family: 'KrazyCustomFont';
-                    src: url('https://appassets.androidplatform.net/book/krazy-user-font/${Uri.encode(fName)}') format('$cssFmt');
+                    src: url('https://appassets.androidplatform.net/book/krazy-user-font/$fontKey');
                     font-weight: normal;
                     font-style: normal;
                     font-display: swap;
@@ -469,9 +482,19 @@ class ReflowableBookEngine(
             }
             else -> ""
         }
-        val fontFamilyRule = if (fontFace != RflFontFace.BOOK_DEFAULT) {
-            "font-family: ${fontFace.cssFamily} !important;"
-        } else ""
+
+        val fontFamilyRule = when {
+            useCustomFont -> "font-family: 'KrazyCustomFont', serif !important;"
+            fontFace != RflFontFace.BOOK_DEFAULT -> "font-family: ${fontFace.cssFamily} !important;"
+            else -> ""
+        }
+
+        // Headings, spans and inline styles must not override the chosen face.
+        val fontInheritCss = if (fontFace != RflFontFace.BOOK_DEFAULT) {
+            "#kb-flow *:not(pre):not(code):not(kbd):not(samp) { font-family: inherit !important; }"
+        } else {
+            ""
+        }
 
         val hyphensCss = when (settings.effectiveHyphenationMode()) {
             HyphenationMode.OFF -> "-webkit-hyphens: none !important; hyphens: none !important;"
@@ -479,13 +502,17 @@ class ReflowableBookEngine(
             HyphenationMode.AUTO -> "-webkit-hyphens: auto !important; hyphens: auto !important; text-align: justify;"
         }
 
-        val isHorizontalPaginated =
-            !isRfxl && settings.displayMode == RflDisplayMode.PAGE && settings.direction == PageDirection.HORIZONTAL
+        // PAGE mode is always horizontal pagination (nothing here can page vertically, and
+        // the settings sheet has no direction control, so a VERTICAL default silently broke PAGE mode).
+        val isHorizontalPaginated = !isRfxl && settings.displayMode == RflDisplayMode.PAGE
 
-        if (!isRfxl && doc.body() != null) {
-            val bodyChildrenHtml = doc.body().html()
-            doc.body().html("<div id=\"kb-clip\"><div id=\"kb-flow\">$bodyChildrenHtml</div></div>")
+        val bodyEl = doc.body()
+        if (!isRfxl && bodyEl != null && doc.getElementById("kb-clip") == null) {
+            val bodyChildrenHtml = bodyEl.html()
+            bodyEl.html("<div id=\"kb-clip\"><div id=\"kb-flow\">$bodyChildrenHtml</div></div>")
         }
+
+        val colsCfg = settings.columns.coerceIn(1, 2)
 
         val rfxlStyle = if (isRfxl) {
             """
@@ -496,15 +523,17 @@ class ReflowableBookEngine(
                 width: 100vw !important;
                 min-height: 100vh !important;
                 aspect-ratio: 16 / 9;
-                background: transparent !important;
-                background-color: transparent !important;
+                background-color: $primaryBg !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 $fontFamilyRule
             }
             """.trimIndent()
         } else if (isHorizontalPaginated) {
-            val cols = settings.columns.coerceIn(1, 2)
+            val padHRem = mLeft + mRight
+            val padVRem = mTop + mBottom
+            // CSS here is only the pre-JS fallback; the bridge script overrides it with explicit px.
+            // column-width = size/cols - gap - 1px (paginator-inline geometry) so the column count is never short.
             """
             $fontFaceCss
             html, body {
@@ -513,8 +542,7 @@ class ReflowableBookEngine(
                 margin: 0 !important;
                 padding: 0 !important;
                 overflow: hidden !important;
-                background: transparent !important;
-                background-color: transparent !important;
+                background-color: $primaryBg !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
             }
@@ -526,19 +554,21 @@ class ReflowableBookEngine(
                 margin: 0 !important;
                 padding: 0 !important;
                 box-sizing: border-box !important;
-                background: transparent !important;
+                background-color: $primaryBg !important;
             }
             #kb-flow {
+                display: block !important;
                 box-sizing: border-box !important;
-                height: calc(100vh - ${mTop + mBottom}rem) !important;
+                width: 100vw !important;
+                height: calc(100vh - ${padVRem}rem) !important;
                 margin: ${mTop}rem 0 ${mBottom}rem 0 !important;
                 padding: 0 ${mRight}rem 0 ${mLeft}rem !important;
-                column-width: calc((100vw - ${mLeft + mRight}rem) / $cols) !important;
-                -webkit-column-width: calc((100vw - ${mLeft + mRight}rem) / $cols) !important;
-                column-gap: ${mLeft + mRight}rem !important;
-                -webkit-column-gap: ${mLeft + mRight}rem !important;
+                column-width: calc(100vw / $colsCfg - ${padHRem}rem - 1px) !important;
+                -webkit-column-width: calc(100vw / $colsCfg - ${padHRem}rem - 1px) !important;
+                column-gap: ${padHRem}rem !important;
+                -webkit-column-gap: ${padHRem}rem !important;
                 column-fill: auto !important;
-                background: transparent !important;
+                -webkit-column-fill: auto !important;
                 background-color: transparent !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
@@ -546,25 +576,38 @@ class ReflowableBookEngine(
                 font-size: ${fontSizeEm}em !important;
                 line-height: ${lineHeightEm}em !important;
                 $hyphensCss
-                overflow-wrap: break-word;
-                will-change: transform;
+                overflow-wrap: break-word !important;
+                word-wrap: break-word !important;
             }
-            #kb-flow * {
-                background-color: transparent !important;
+            #kb-flow p, #kb-flow li, #kb-flow blockquote, #kb-flow div, #kb-flow section, #kb-flow article {
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
-                font-family: ${if (fontFace != RflFontFace.BOOK_DEFAULT) "inherit !important" else "inherit"};
+                ${if (fontFace != RflFontFace.BOOK_DEFAULT) "font-family: inherit !important;" else ""}
             }
+            $fontInheritCss
             #kb-flow p {
                 margin-top: 0 !important;
                 margin-bottom: ${paraSpacingEm}em !important;
                 text-indent: ${paraIndentEm}em !important;
                 break-inside: auto;
             }
-            #kb-flow img, #kb-flow svg {
+            #kb-flow h1, #kb-flow h2, #kb-flow h3, #kb-flow h4, #kb-flow h5, #kb-flow h6 {
+                color: $textHexCss !important;
+                -webkit-text-fill-color: $textHexCss !important;
+                break-after: avoid;
+                page-break-after: avoid;
+            }
+            #kb-flow img, #kb-flow svg, #kb-flow video {
                 max-width: 100% !important;
-                max-height: calc(100vh - ${mTop + mBottom + 1f}rem) !important;
+                max-height: calc(100vh - ${padVRem + 1f}rem) !important;
+                width: auto !important;
                 height: auto !important;
+                break-inside: avoid;
+                page-break-inside: avoid;
+            }
+            #kb-flow pre, #kb-flow code {
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
                 break-inside: avoid;
             }
             #kb-flow a[href] {
@@ -576,19 +619,24 @@ class ReflowableBookEngine(
             """.trimIndent()
         } else {
             val columnCss = if (settings.displayMode == RflDisplayMode.PAGE && settings.columns == 2) {
-                "column-count: 2; column-gap: 2rem;"
-            } else ""
+                "column-count: 2; column-gap: 2rem; column-fill: auto;"
+            } else {
+                ""
+            }
             val pageBreakCss = if (settings.displayMode == RflDisplayMode.SCROLL && settings.scrollPageBreaks) {
                 "background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(100vh - 2px), rgba(11,87,208,0.18) calc(100vh - 1px), transparent 100vh);"
-            } else ""
+            } else {
+                ""
+            }
             val bodyFontOverride = if (fontFace != RflFontFace.BOOK_DEFAULT) {
                 "font-family: inherit !important;"
-            } else ""
+            } else {
+                ""
+            }
             """
             $fontFaceCss
             html, body {
-                background: transparent !important;
-                background-color: transparent !important;
+                background-color: $primaryBg !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 margin: 0 !important;
@@ -596,7 +644,6 @@ class ReflowableBookEngine(
                 box-sizing: border-box !important;
             }
             #kb-clip, #kb-flow {
-                background: transparent !important;
                 background-color: transparent !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
@@ -610,12 +657,12 @@ class ReflowableBookEngine(
                 $columnCss
                 $pageBreakCss
             }
-            #kb-flow * {
-                background-color: transparent !important;
+            #kb-flow p, #kb-flow li, #kb-flow blockquote, #kb-flow div, #kb-flow section, #kb-flow article {
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 $bodyFontOverride
             }
+            $fontInheritCss
             #kb-flow p {
                 margin-top: 0 !important;
                 margin-bottom: ${paraSpacingEm}em !important;
@@ -635,54 +682,171 @@ class ReflowableBookEngine(
         }
 
         val horizontalModeFlag = if (isHorizontalPaginated) "true" else "false"
+        // ASCII only inside this script. Layout mirrors paginator-inline: explicit px, trunc'd column width,
+        // gap = left+right margins so one page stride == viewport width.
+        // The red #kb-dbg strip is a temporary diagnostic: delete dbg() and its calls once pages show.
         val bridgeScript = """
             <script>
             (function() {
                 window.__krazyHorizontalMode = $horizontalModeFlag;
                 window.__krazyPageIndex = 0;
+                var CFG = {cols: $colsCfg, mt: $mTop, mb: $mBottom, ml: $mLeft, mr: $mRight};
+                var tries = 0;
+                var fellBack = false;
 
-                function pageWidthPx() {
-                    var clip = document.getElementById('kb-clip');
-                    return Math.max((clip && clip.clientWidth) || window.innerWidth || document.documentElement.clientWidth || 360, 100);
+                function clipEl() { return document.getElementById('kb-clip'); }
+                function flowEl() { return document.getElementById('kb-flow') || document.body; }
+                function viewW() { return window.innerWidth || document.documentElement.clientWidth || 0; }
+                function viewH() { return window.innerHeight || document.documentElement.clientHeight || 0; }
+                function put(el, k, v) { el.style.setProperty(k, v, 'important'); }
+                function remPx() {
+                    var fs = 16;
+                    try { fs = parseFloat(window.getComputedStyle(document.documentElement).fontSize) || 16; } catch (e) {}
+                    return fs;
+                }
+                function notify(idx, total) {
+                    if (window.KrazyBridge && window.KrazyBridge.onSubPageChanged) {
+                        window.KrazyBridge.onSubPageChanged(idx, total);
+                    }
+                }
+                function dbg(msg) {
+                    var d = document.getElementById('kb-dbg');
+                    if (!d) {
+                        d = document.createElement('div');
+                        d.id = 'kb-dbg';
+                        d.style.cssText = 'position:fixed;left:0;top:0;z-index:99999;background:#c00;color:#fff;font:11px monospace;padding:2px 4px;pointer-events:none;';
+                        document.body.appendChild(d);
+                    }
+                    d.textContent = msg;
                 }
 
-                function flowEl() {
-                    return document.getElementById('kb-flow') || document.body;
+                function applyLayout() {
+                    if (!window.__krazyHorizontalMode || fellBack) return false;
+                    var clip = clipEl();
+                    var flow = flowEl();
+                    var w = viewW();
+                    var h = viewH();
+                    if (!clip || flow === document.body || w < 50 || h < 50) return false;
+                    var rem = remPx();
+                    var ml = CFG.ml * rem, mr = CFG.mr * rem, mt = CFG.mt * rem, mb = CFG.mb * rem;
+                    var gap = ml + mr;
+                    var colW = Math.max(40, Math.floor(w / CFG.cols - gap));
+                    put(clip, 'width', w + 'px');
+                    put(clip, 'height', h + 'px');
+                    put(flow, 'box-sizing', 'border-box');
+                    put(flow, 'width', w + 'px');
+                    put(flow, 'height', Math.max(40, h - mt - mb) + 'px');
+                    put(flow, 'margin', mt + 'px 0 ' + mb + 'px 0');
+                    put(flow, 'padding', '0 ' + mr + 'px 0 ' + ml + 'px');
+                    put(flow, 'column-width', colW + 'px');
+                    put(flow, '-webkit-column-width', colW + 'px');
+                    put(flow, 'column-gap', gap + 'px');
+                    put(flow, '-webkit-column-gap', gap + 'px');
+                    put(flow, 'column-fill', 'auto');
+                    put(flow, '-webkit-column-fill', 'auto');
+                    return true;
+                }
+
+                function contentRightPx() {
+                    var f = flowEl();
+                    var clip = clipEl();
+                    var best = Math.max(clip ? clip.scrollWidth : 0, f.scrollWidth || 0);
+                    try {
+                        var base = f.getBoundingClientRect().left;
+                        var range = document.createRange();
+                        range.selectNodeContents(f);
+                        var rects = range.getClientRects();
+                        for (var i = 0; i < rects.length; i++) {
+                            var r = rects[i];
+                            if (r.width > 0 || r.height > 0) {
+                                var rel = r.right - base;
+                                if (rel > best) best = rel;
+                            }
+                        }
+                    } catch (e) {}
+                    return best;
                 }
 
                 window.krazyTotalSubPages = function() {
                     if (!window.__krazyHorizontalMode) return 1;
-                    var f = flowEl();
-                    var sw = (f && f.scrollWidth) || document.documentElement.scrollWidth || pageWidthPx();
-                    return Math.max(1, Math.round(sw / pageWidthPx()));
+                    var pw = Math.max(viewW(), 100);
+                    return Math.max(1, Math.ceil((contentRightPx() - 4) / pw));
                 };
+
+                function layoutBroken(total) {
+                    var f = flowEl();
+                    var r = f.getBoundingClientRect();
+                    if (r.height < 1 || r.width < 1) return true;
+                    var hasText = ((f.textContent || '').replace(/\s+/g, '')).length > 0;
+                    return hasText && total <= 1 && (f.scrollHeight - f.clientHeight) > 8;
+                }
+
+                function fallbackToScrolled() {
+                    if (fellBack) return;
+                    fellBack = true;
+                    window.__krazyHorizontalMode = false;
+                    var de = document.documentElement;
+                    var b = document.body;
+                    var clip = clipEl();
+                    var f = flowEl();
+                    put(de, 'overflow', 'auto'); put(de, 'height', 'auto'); put(de, 'width', '100%');
+                    put(b, 'overflow', 'visible'); put(b, 'height', 'auto'); put(b, 'width', '100%');
+                    if (clip) {
+                        put(clip, 'overflow', 'visible'); put(clip, 'height', 'auto'); put(clip, 'width', '100%');
+                    }
+                    put(f, 'height', 'auto'); put(f, 'width', 'auto');
+                    put(f, 'column-width', 'auto'); put(f, '-webkit-column-width', 'auto');
+                    put(f, 'column-gap', 'normal'); put(f, 'transform', 'none');
+                    dbg('FELL BACK to scrolled');
+                    notify(0, 1);
+                }
 
                 window.krazyGoSubPage = function(idx) {
                     if (!window.__krazyHorizontalMode) return false;
                     var total = window.krazyTotalSubPages();
-                    var clamped = Math.max(0, Math.min(idx, total - 1));
+                    var clamped = Math.max(0, Math.min(Math.floor(Number(idx) || 0), total - 1));
                     window.__krazyPageIndex = clamped;
-                    var offset = clamped * pageWidthPx();
                     var f = flowEl();
                     if (f) {
-                        f.style.transition = 'transform 0.22s ease-out';
-                        f.style.transform = 'translateX(' + (-offset) + 'px)';
+                        var offset = clamped * viewW();
+                        f.style.transform = clamped > 0 ? ('translateX(' + (-offset) + 'px)') : 'translateX(0px)';
                     }
-                    if (window.KrazyBridge && window.KrazyBridge.onSubPageChanged) {
-                        window.KrazyBridge.onSubPageChanged(clamped, total);
-                    }
+                    notify(clamped, total);
                     return true;
                 };
 
-                window.krazyMeasure = function() {
-                    if (!window.__krazyHorizontalMode) return 1;
+                window.krazyGoToProgress = function(fraction) {
+                    if (!window.__krazyHorizontalMode) return false;
                     var total = window.krazyTotalSubPages();
+                    var clampedFrac = Math.max(0, Math.min(1, Number(fraction) || 0));
+                    var targetIdx = Math.min(total - 1, Math.floor(clampedFrac * total));
+                    return window.krazyGoSubPage(targetIdx);
+                };
+
+                window.krazyMeasure = function() {
+                    if (!window.__krazyHorizontalMode) {
+                        if (!fellBack) dbg('horizontal=false fb=' + fellBack);
+                        return 1;
+                    }
+                    var ok = applyLayout();
+                    var total = window.krazyTotalSubPages();
+                    if (ok) {
+                        tries++;
+                        if (tries >= 4 && layoutBroken(total)) {
+                            fallbackToScrolled();
+                            return 1;
+                        }
+                    }
                     if (window.__krazyPageIndex >= total) {
                         window.__krazyPageIndex = Math.max(0, total - 1);
                     }
-                    if (window.KrazyBridge && window.KrazyBridge.onSubPageChanged) {
-                        window.KrazyBridge.onSubPageChanged(window.__krazyPageIndex, total);
-                    }
+                    window.krazyGoSubPage(window.__krazyPageIndex);
+                    var f = flowEl();
+                    dbg('h=true ' + viewW() + 'x' + viewH() + ' ok=' + ok +
+                        ' cw=' + window.getComputedStyle(f).columnWidth +
+                        ' sh=' + f.scrollHeight + '/' + f.clientHeight +
+                        ' total=' + total + ' kids=' + f.children.length +
+                        ' txt=' + (f.textContent || '').length);
                     return total;
                 };
 
@@ -707,8 +871,8 @@ class ReflowableBookEngine(
                     var root = flowEl() || document.body;
                     var selector = includeCode ? 'h1,h2,h3,h4,p,li,blockquote,pre,code' : 'h1,h2,h3,h4,p,li,blockquote';
                     var blocks = root.querySelectorAll(selector);
-                    var w = pageWidthPx();
-                    var h = Math.max(window.innerHeight || document.documentElement.clientHeight || 640, 100);
+                    var w = Math.max(viewW(), 100);
+                    var h = Math.max(viewH(), 100);
                     var visible = [];
                     for (var i = 0; i < blocks.length; i++) {
                         var el = blocks[i];
@@ -754,13 +918,43 @@ class ReflowableBookEngine(
                     }
                 }, true);
 
-                if (document.fonts && document.fonts.ready) {
-                    document.fonts.ready.then(function() {
-                        setTimeout(function() { window.krazyMeasure(); }, 60);
+                var clipNode = clipEl();
+                if (clipNode) {
+                    // The UA may scroll an overflow:hidden clip on focus/selection; we page by transform only.
+                    clipNode.addEventListener('scroll', function() {
+                        if (clipNode.scrollLeft !== 0) clipNode.scrollLeft = 0;
                     });
                 }
+
+                var imgs = document.querySelectorAll('img');
+                for (var i = 0; i < imgs.length; i++) {
+                    if (!imgs[i].complete) {
+                        imgs[i].addEventListener('load', function() { setTimeout(function() { window.krazyMeasure(); }, 40); });
+                        imgs[i].addEventListener('error', function() { setTimeout(function() { window.krazyMeasure(); }, 40); });
+                    }
+                }
+
+                if (document.fonts) {
+                    if (document.fonts.ready) {
+                        document.fonts.ready.then(function() {
+                            setTimeout(function() { window.krazyMeasure(); }, 40);
+                        });
+                    }
+                    if (document.fonts.addEventListener) {
+                        document.fonts.addEventListener('loadingdone', function() {
+                            setTimeout(function() { window.krazyMeasure(); }, 40);
+                        });
+                    }
+                }
+                window.addEventListener('load', function() {
+                    setTimeout(function() { window.krazyMeasure(); }, 40);
+                    setTimeout(function() { window.krazyMeasure(); }, 250);
+                });
                 window.addEventListener('resize', function() { setTimeout(function() { window.krazyMeasure(); }, 50); });
-                setTimeout(function() { window.krazyMeasure(); }, 120);
+                setTimeout(function() { window.krazyMeasure(); }, 80);
+                setTimeout(function() { window.krazyMeasure(); }, 300);
+                setTimeout(function() { window.krazyMeasure(); }, 800);
+                setTimeout(function() { window.krazyMeasure(); }, 1500);
             })();
             </script>
         """.trimIndent()
@@ -770,23 +964,28 @@ class ReflowableBookEngine(
         return doc.outerHtml()
     }
 
-    @Volatile
-    private var activeCustomFontPath: String = ""
-
     fun createAssetPathHandler(): WebViewAssetLoader.PathHandler {
+        // Binary responses: no charset, explicit 200 + CORS so fonts load regardless of the page origin.
+        fun binaryResponse(mime: String, stream: InputStream) = WebResourceResponse(
+            mime, null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), stream
+        )
+
         return WebViewAssetLoader.PathHandler { path ->
-            val clean = path.trimStart('/')
-            if (clean.startsWith("krazy-user-font/") && activeCustomFontPath.isNotBlank()) {
-                val mime = guessAssetMime(activeCustomFontPath)
-                if (activeCustomFontPath.startsWith("content://")) {
-                    val stream = runCatching { resolver.openInputStream(Uri.parse(activeCustomFontPath)) }.getOrNull()
-                    if (stream != null) return@PathHandler WebResourceResponse(mime, "UTF-8", stream)
-                } else {
-                    val fontFile = File(activeCustomFontPath)
-                    if (fontFile.exists() && fontFile.isFile) {
-                        val fileMime = guessAssetMime(fontFile.name)
-                        val stream = runCatching { FileInputStream(fontFile) }.getOrNull()
-                        if (stream != null) return@PathHandler WebResourceResponse(fileMime, "UTF-8", stream)
+            val clean = normalizeRelativePath(path)
+
+            if (clean.startsWith("krazy-user-font/")) {
+                val fontKey = clean.removePrefix("krazy-user-font/")
+                val targetPath = customFontRegistry[fontKey]
+                if (!targetPath.isNullOrBlank()) {
+                    if (targetPath.startsWith("content://")) {
+                        val stream = runCatching { resolver.openInputStream(Uri.parse(targetPath)) }.getOrNull()
+                        if (stream != null) return@PathHandler binaryResponse(guessAssetMime(fontKey), stream)
+                    } else {
+                        val fontFile = File(targetPath.removePrefix("file://"))
+                        if (fontFile.exists() && fontFile.isFile) {
+                            val stream = runCatching { FileInputStream(fontFile) }.getOrNull()
+                            if (stream != null) return@PathHandler binaryResponse(guessAssetMime(fontFile.name), stream)
+                        }
                     }
                 }
             }
@@ -801,8 +1000,17 @@ class ReflowableBookEngine(
                 if (resId != null) {
                     val stream = runCatching { context.resources.openRawResource(resId) }.getOrNull()
                     if (stream != null) {
-                        return@PathHandler WebResourceResponse("font/ttf", "UTF-8", stream)
+                        return@PathHandler binaryResponse("font/ttf", stream)
                     }
+                }
+            }
+
+            val fileBacked = mobiResourceFiles[clean]
+                ?: mobiResourceFiles[clean.substringAfterLast('/')]
+            if (fileBacked != null && fileBacked.isFile) {
+                val stream = runCatching { FileInputStream(fileBacked) }.getOrNull()
+                if (stream != null) {
+                    return@PathHandler WebResourceResponse(guessAssetMime(clean), "UTF-8", stream)
                 }
             }
 
@@ -854,9 +1062,10 @@ class ReflowableBookEngine(
     }
 
     fun resolveInternalLinkChapterIndex(href: String): Int? {
-        val cleanHref = href.substringBefore('#').substringAfterLast('/')
-        return chapters.indexOfFirst { it.assetPath.substringAfterLast('/').equals(cleanHref, ignoreCase = true) }
-            .takeIf { it >= 0 }
+        val cleanHref = normalizeRelativePath(href).substringAfterLast('/')
+        return chapters.indexOfFirst {
+            normalizeRelativePath(it.assetPath).substringAfterLast('/').equals(cleanHref, ignoreCase = true)
+        }.takeIf { it >= 0 }
     }
 
     private fun epubImageEntries(): List<String> {
@@ -864,25 +1073,28 @@ class ReflowableBookEngine(
         return zf.entries.filter { entry ->
             val lower = entry.path.lowercase(Locale.ROOT)
             !entry.isDirectory && (lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                lower.endsWith(".png") || lower.endsWith(".webp"))
+                lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".svg"))
         }.map { it.path }
     }
 
     private fun readZipEntry(zf: SevenZipArchive, path: String): ByteArray? {
-        return zf.find(path)?.let { runCatching { zf.read(it, 24 * 1024 * 1024) }.getOrNull() }
+        val normalized = normalizeRelativePath(path)
+        val entry = zf.find(normalized) ?: zf.find(path) ?: return null
+        return runCatching { zf.read(entry, Int.MAX_VALUE) }.getOrNull()
     }
 
     private fun resolveOpfPath(href: String): String {
-        val clean = href.substringBefore('#').trimStart('/')
-        return if (opfBaseDir.isBlank()) clean else "$opfBaseDir/$clean"
+        val rel = normalizeRelativePath(href)
+        if (opfBaseDir.isBlank()) return rel
+        if (rel == opfBaseDir || rel.startsWith("$opfBaseDir/")) return rel
+        return normalizeRelativePath("$opfBaseDir/$rel")
     }
 
     private fun peekChapterTitle(zf: SevenZipArchive, path: String): String? {
-        val entry = zf.find(path) ?: return null
+        val bytes = readZipEntry(zf, path) ?: return null
+        if (bytes.isEmpty()) return null
         return runCatching {
-            val bytes = zf.read(entry, 24 * 1024 * 1024)
-            if (bytes.isEmpty()) return@runCatching null
-            HtmlSplitter.extractXhtmlTitle(String(bytes, 0, minOf(bytes.size, 16 * 1024), Charsets.UTF_8))
+            HtmlSplitter.extractXhtmlTitle(bytes.toString(Charsets.UTF_8))
         }.getOrNull()
     }
 
@@ -940,12 +1152,12 @@ class ReflowableBookEngine(
                 "item" -> {
                     val id = el.attr("id").trim()
                     val href = el.attr("href").trim()
-                    val props = el.attr("properties").trim()
+                    val props = el.attr("properties").trim().split(Regex("\\s+"))
                     val media = el.attr("media-type").trim()
                     if (id.isNotBlank() && href.isNotBlank()) {
                         manifest[id] = href
-                        if (props.contains("nav")) navHref = href
-                        if (media.contains("ncx")) ncxHref = href
+                        if ("nav" in props) navHref = href
+                        if (media.contains("ncx", ignoreCase = true)) ncxHref = href
                     }
                 }
                 "itemref" -> {
@@ -973,31 +1185,43 @@ class ReflowableBookEngine(
     private fun parseOutlineTitles(bytes: ByteArray): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         runCatching {
-            val text = String(bytes, Charsets.UTF_8)
+            val text = bytes.toString(Charsets.UTF_8)
             val doc = Jsoup.parse(text)
             doc.select("a[href]").forEach { a ->
-                val href = a.attr("href").substringBefore('#')
+                val rawHref = a.attr("href").substringBefore('#')
                 val label = a.text().trim()
-                if (href.isNotBlank() && label.isNotBlank()) map[href] = label
+                if (rawHref.isNotBlank() && label.isNotBlank()) {
+                    map[rawHref] = label
+                    map[normalizeRelativePath(rawHref)] = label
+                }
             }
             doc.select("navPoint").forEach { np ->
                 val label = np.selectFirst("navLabel text")?.text()?.trim().orEmpty()
-                val src = np.selectFirst("content")?.attr("src")?.substringBefore('#').orEmpty()
-                if (src.isNotBlank() && label.isNotBlank()) map[src] = label
+                val rawSrc = np.selectFirst("content")?.attr("src")?.substringBefore('#').orEmpty()
+                if (rawSrc.isNotBlank() && label.isNotBlank()) {
+                    map[rawSrc] = label
+                    map[normalizeRelativePath(rawSrc)] = label
+                }
             }
         }
         return map
     }
 
     private fun countWords(html: String): Int {
-        val plain = html.replace(Regex("<[^>]+>"), " ")
-        return plain.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        if (html.isBlank()) return 0
+        val text = Jsoup.parseBodyFragment(html).text().trim()
+        if (text.isEmpty()) return 0
+        return text.split(Regex("\\s+")).count { it.isNotBlank() }
     }
 
     override fun close() {
         prefetchScope.cancel()
         chapterHtmlCache.clear()
         resourceMap.clear()
+        mobiResourceFiles.clear()
+        customFontRegistry.clear()
+        runCatching { mobiAssetDir?.deleteRecursively() }
+        mobiAssetDir = null
         runCatching { epubArchive?.close() }
         epubArchive = null
     }

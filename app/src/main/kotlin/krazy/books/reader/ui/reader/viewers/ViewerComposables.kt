@@ -453,9 +453,14 @@ fun ReflowableViewerSurface(
         }
     }
 
+    // The engine may not exist yet when this is first composed, so resolve it per request
+    // instead of capturing a null handler once.
     val assetLoader = remember(host) {
         WebViewAssetLoader.Builder()
-            .addPathHandler("/book/", host.engine?.createAssetPathHandler() ?: WebViewAssetLoader.PathHandler { null })
+            .addPathHandler(
+                "/book/",
+                WebViewAssetLoader.PathHandler { path -> host.engine?.createAssetPathHandler()?.handle(path) }
+            )
             .build()
     }
 
@@ -538,7 +543,8 @@ fun ReflowableViewerSurface(
                 PageTurnAnimation.NONE, PageTurnAnimation.CURL -> Unit
                 PageTurnAnimation.FADE -> alpha = 0.25f + 0.75f * p
                 PageTurnAnimation.SLIDE -> {
-                    if (rflSettings.direction == PageDirection.HORIZONTAL) {
+                    // PAGE mode is always horizontal.
+                    if (rflSettings.displayMode == RflDisplayMode.PAGE || rflSettings.direction == PageDirection.HORIZONTAL) {
                         translationX = turnDir * (1f - p) * size.width * 0.35f
                     } else {
                         translationY = turnDir * (1f - p) * size.height * 0.25f
@@ -632,14 +638,12 @@ fun ReflowableViewerSurface(
                                     val dy = e2.y - e1.y
                                     val distThreshold = latestSwipeThreshold.value
                                     val minVel = latestFlingVelocity.value
-                                    if (latestDirection.value == PageDirection.HORIZONTAL) {
+                                    // PAGE mode is always horizontal; vertical page flings no longer exist.
+                                    if (latestDisplayMode.value == RflDisplayMode.PAGE ||
+                                        latestDirection.value == PageDirection.HORIZONTAL
+                                    ) {
                                         if (abs(dx) > abs(dy) && (abs(dx) > distThreshold || abs(velocityX) > minVel)) {
                                             if (dx < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
-                                            return true
-                                        }
-                                    } else if (latestDisplayMode.value == RflDisplayMode.PAGE) {
-                                        if (abs(dy) > abs(dx) && (abs(dy) > distThreshold || abs(velocityY) > minVel)) {
-                                            if (dy < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
                                             return true
                                         }
                                     }

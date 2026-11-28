@@ -13,7 +13,6 @@ import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ComicLayoutMode
 import krazy.books.reader.model.Locator
-import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.TocEntry
 import krazy.books.reader.model.ViewerCategory
@@ -181,8 +180,8 @@ class ReflowableViewerHost(
     val currentHtml: StateFlow<String> = _currentHtml.asStateFlow()
 
     override suspend fun open(uri: Uri, locator: Locator?) {
-        val thresholdKb = settingsRepo.rflSettings.value.chapterByteThresholdKb
-        val eng = ReflowableBookEngine(context, uri, format, thresholdKb)
+        // Chapter size limit removed: the engine never splits chapters by bytes.
+        val eng = ReflowableBookEngine(context, uri, format)
         eng.isJsAllowedFlag = settingsRepo.securitySettings.value.allowBookJs
         val (meta, tocList) = eng.open()
         engine = eng
@@ -236,7 +235,8 @@ class ReflowableViewerHost(
     override suspend fun next(): Boolean {
         val s = settingsRepo.rflSettings.value
         val wv = webViewRef
-        if (s.displayMode == RflDisplayMode.PAGE && s.direction == PageDirection.HORIZONTAL && wv != null) {
+        // PAGE mode is always horizontal pagination (direction no longer gates it).
+        if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
             val movedInChapter = withContext(Dispatchers.Main) {
                 evaluateJsBoolean(wv, "window.krazyNextSubPage && window.krazyNextSubPage()")
             }
@@ -260,7 +260,7 @@ class ReflowableViewerHost(
     override suspend fun prev(): Boolean {
         val s = settingsRepo.rflSettings.value
         val wv = webViewRef
-        if (s.displayMode == RflDisplayMode.PAGE && s.direction == PageDirection.HORIZONTAL && wv != null) {
+        if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
             val movedInChapter = withContext(Dispatchers.Main) {
                 evaluateJsBoolean(wv, "window.krazyPrevSubPage && window.krazyPrevSubPage()")
             }

@@ -486,13 +486,6 @@ private fun RflSettingsFragment(
             onCheckedChange = { v -> onUpdate { it.copy(scrollPageBreaks = v) } }
         )
     }
-
-    Text("Chapter Split Threshold: ${rfl.chapterByteThresholdKb} KB")
-    Slider(
-        value = rfl.chapterByteThresholdKb.toFloat(),
-        onValueChange = { v -> onUpdate { it.copy(chapterByteThresholdKb = v.toInt()) } },
-        valueRange = 64f..1024f
-    )
 }
 
 @Composable

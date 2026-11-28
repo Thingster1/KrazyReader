@@ -1,6 +1,7 @@
 package krazy.books.reader.engine.reflowable
 
 import android.os.Process
+import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.RflFontFace
 import krazy.books.reader.model.RflSettings
 import kotlinx.coroutines.CoroutineScope
@@ -12,18 +13,40 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.ceil
+import kotlin.math.max
 
 data class ChapterMeasurement(
     val chapterIndex: Int,
     val title: String,
     val estimatedPages: Int,
-    val wordCount: Int
+    val wordCount: Int,
+    val isLiveMeasured: Boolean = false
 )
 
-class ChapterMeasurer {
+class ChapterMeasurer(
+    private val sequentialSlots: Int = DEFAULT_SEQUENTIAL_SLOTS
+) {
+    companion object {
+        const val DEFAULT_SEQUENTIAL_SLOTS = 8
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val stateMutex = Mutex()
     private var measureJob: Job? = null
+
+    @Volatile
+    private var sequentialAnchor: Int = 0
+
+    @Volatile
+    private var pausedUntilMs: Long = 0L
+
+    private var currentChapters: List<SpineChapter> = emptyList()
+    private var currentSettings: RflSettings? = null
+    private var currentViewportWidthDp: Int = 360
+    private var currentViewportHeightDp: Int = 640
 
     private val _measurements = MutableStateFlow<List<ChapterMeasurement>>(emptyList())
     val measurements: StateFlow<List<ChapterMeasurement>> = _measurements.asStateFlow()
@@ -34,59 +57,270 @@ class ChapterMeasurer {
     private val _isMeasuring = MutableStateFlow(false)
     val isMeasuring: StateFlow<Boolean> = _isMeasuring.asStateFlow()
 
+    private val _measuredChaptersCount = MutableStateFlow(0)
+    val measuredChaptersCount: StateFlow<Int> = _measuredChaptersCount.asStateFlow()
+
     fun measureAll(
         chapters: List<SpineChapter>,
         settings: RflSettings,
         viewportWidthDp: Int,
-        viewportHeightDp: Int
+        viewportHeightDp: Int,
+        anchorChapter: Int = 0
     ) {
         measureJob?.cancel()
+        currentChapters = chapters
+        currentSettings = settings
+        currentViewportWidthDp = viewportWidthDp.coerceAtLeast(120)
+        currentViewportHeightDp = viewportHeightDp.coerceAtLeast(160)
+        sequentialAnchor = anchorChapter.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+
+        if (chapters.isEmpty()) {
+            _measurements.value = emptyList()
+            _totalPages.value = 1
+            _measuredChaptersCount.value = 0
+            _isMeasuring.value = false
+            return
+        }
+
         measureJob = scope.launch {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             _isMeasuring.value = true
-            val fontScale = settings.fontSizeEm.effective().coerceAtLeast(0.6f)
-            val lineScale = settings.lineHeightEm.effective().coerceAtLeast(1.0f)
-            val faceAdvanceFactor = when (settings.fontFace.effective()) {
-                RflFontFace.JETBRAINS_MONO, RflFontFace.MONOSPACE -> 1.15f
-                RflFontFace.PLUS_JAKARTA -> 0.96f
-                else -> 1.0f
-            }
-            val cols = settings.columns.coerceIn(1, 2)
-            val marginH = settings.marginLeftRem.effective() +
-                (if (settings.syncOppositeMargins) settings.marginLeftRem.effective() else settings.marginRightRem.effective())
-            val marginV = settings.marginTopRem.effective() +
-                (if (settings.syncOppositeMargins) settings.marginTopRem.effective() else settings.marginBottomRem.effective())
 
-            val usableAreaRatio = ((viewportWidthDp - marginH * 16f).coerceAtLeast(160f) / 360f) *
-                ((viewportHeightDp - marginV * 16f).coerceAtLeast(240f) / 640f)
-            val wordsPerPage = ((260f * usableAreaRatio * cols) / (fontScale * faceAdvanceFactor * (lineScale / 1.4f)))
-                .coerceIn(70f, 900f)
-
-            val list = ArrayList<ChapterMeasurement>(chapters.size)
-            var runningPages = 0
-            for (ch in chapters) {
-                val pages = ceil(ch.estimatedWords.coerceAtLeast(1) / wordsPerPage).toInt().coerceAtLeast(1)
-                runningPages += pages
-                list.add(ChapterMeasurement(ch.index, ch.title, pages, ch.estimatedWords))
-                _measurements.value = list.toList()
-                _totalPages.value = runningPages
+            val initial = stateMutex.withLock {
+                val existingByIndex = _measurements.value.associateBy { it.chapterIndex }
+                chapters.mapIndexed { idx, ch ->
+                    val prev = existingByIndex[ch.index]
+                    if (prev != null && prev.isLiveMeasured) {
+                        prev.copy(title = ch.title, wordCount = ch.estimatedWords)
+                    } else {
+                        val est = estimateChapterPages(
+                            chapter = ch,
+                            settings = settings,
+                            viewportWidthDp = currentViewportWidthDp,
+                            viewportHeightDp = currentViewportHeightDp
+                        )
+                        ChapterMeasurement(
+                            chapterIndex = ch.index,
+                            title = ch.title,
+                            estimatedPages = est,
+                            wordCount = ch.estimatedWords,
+                            isLiveMeasured = false
+                        )
+                    }
+                }
             }
+
+            publishMeasurements(initial)
+
+            // Sweep window around anchor first, then remaining chapters in order
+            val orderedIndices = buildOrderedIndices(chapters.size, sequentialAnchor)
+            for (idx in orderedIndices) {
+                if (measureJob?.isActive != true) return@launch
+                waitIfPaused()
+
+                val updated = stateMutex.withLock {
+                    val list = _measurements.value.toMutableList()
+                    val targetPos = list.indexOfFirst { it.chapterIndex == chapters[idx].index }
+                    if (targetPos < 0) return@withLock null
+                    val currentItem = list[targetPos]
+                    if (currentItem.isLiveMeasured) return@withLock list
+
+                    val ch = chapters[idx]
+                    val est = estimateChapterPages(
+                        chapter = ch,
+                        settings = settings,
+                        viewportWidthDp = currentViewportWidthDp,
+                        viewportHeightDp = currentViewportHeightDp
+                    )
+                    list[targetPos] = currentItem.copy(
+                        title = ch.title,
+                        estimatedPages = est,
+                        wordCount = ch.estimatedWords
+                    )
+                    list
+                }
+
+                if (updated != null) {
+                    publishMeasurements(updated)
+                }
+            }
+
             _isMeasuring.value = false
+        }
+    }
+
+    fun reanchor(chapterIndex: Int) {
+        if (currentChapters.isEmpty()) return
+        val clamped = chapterIndex.coerceIn(0, currentChapters.size - 1)
+        if (clamped == sequentialAnchor) return
+        sequentialAnchor = clamped
+        val settings = currentSettings ?: return
+        measureAll(
+            chapters = currentChapters,
+            settings = settings,
+            viewportWidthDp = currentViewportWidthDp,
+            viewportHeightDp = currentViewportHeightDp,
+            anchorChapter = clamped
+        )
+    }
+
+    fun navigateExplicit(chapterIndex: Int) {
+        if (currentChapters.isEmpty()) return
+        val clamped = chapterIndex.coerceIn(0, currentChapters.size - 1)
+        sequentialAnchor = clamped
+        val settings = currentSettings ?: return
+
+        scope.launch {
+            val updated = stateMutex.withLock {
+                val list = _measurements.value.toMutableList()
+                val targetPos = list.indexOfFirst { it.chapterIndex == currentChapters[clamped].index }
+                if (targetPos >= 0 && !list[targetPos].isLiveMeasured) {
+                    val ch = currentChapters[clamped]
+                    val est = estimateChapterPages(
+                        chapter = ch,
+                        settings = settings,
+                        viewportWidthDp = currentViewportWidthDp,
+                        viewportHeightDp = currentViewportHeightDp
+                    )
+                    list[targetPos] = list[targetPos].copy(
+                        title = ch.title,
+                        estimatedPages = est,
+                        wordCount = ch.estimatedWords
+                    )
+                    list
+                } else {
+                    null
+                }
+            }
+            if (updated != null) {
+                publishMeasurements(updated)
+            }
+        }
+    }
+
+    fun pauseFor(durationMs: Long) {
+        if (durationMs > 0L) {
+            pausedUntilMs = System.currentTimeMillis() + durationMs
         }
     }
 
     /**
      * Reconciles estimated page count for the active chapter with the WebView's live
-     * measured subpage count after fonts and CSS columns finish layout.
+     * measured sub-page count after fonts, images, and CSS multi-column layout settle.
      */
     fun reportLiveChapterPages(chapterIndex: Int, liveTotalPages: Int) {
+        if (liveTotalPages < 1) return
         val current = _measurements.value.toMutableList()
         val idx = current.indexOfFirst { it.chapterIndex == chapterIndex }
-        if (idx >= 0 && liveTotalPages >= 1) {
-            current[idx] = current[idx].copy(estimatedPages = liveTotalPages)
-            _measurements.value = current
-            _totalPages.value = current.sumOf { it.estimatedPages }.coerceAtLeast(1)
+        if (idx >= 0) {
+            current[idx] = current[idx].copy(
+                estimatedPages = liveTotalPages,
+                isLiveMeasured = true
+            )
+            publishMeasurements(current)
         }
+    }
+
+    fun globalPageFor(chapterIndex: Int, subPage: Int): Int {
+        val list = _measurements.value
+        if (list.isEmpty()) return 0
+        var offset = 0
+        for (item in list) {
+            if (item.chapterIndex == chapterIndex) {
+                return offset + subPage.coerceIn(0, (item.estimatedPages - 1).coerceAtLeast(0))
+            }
+            offset += item.estimatedPages.coerceAtLeast(1)
+        }
+        return offset
+    }
+
+    fun findChapterForGlobalPage(globalPage: Int): Pair<Int, Int> {
+        val list = _measurements.value
+        if (list.isEmpty()) return 0 to 0
+        var remaining = globalPage.coerceAtLeast(0)
+        for (item in list) {
+            val count = item.estimatedPages.coerceAtLeast(1)
+            if (remaining < count) {
+                val sub = if (item.isLiveMeasured) remaining else 0
+                return item.chapterIndex to sub
+            }
+            remaining -= count
+        }
+        val last = list.last()
+        val lastSub = if (last.isLiveMeasured) (last.estimatedPages - 1).coerceAtLeast(0) else 0
+        return last.chapterIndex to lastSub
+    }
+
+    private suspend fun waitIfPaused() {
+        while (true) {
+            val remaining = pausedUntilMs - System.currentTimeMillis()
+            if (remaining <= 0L) return
+            kotlinx.coroutines.delay(remaining.coerceAtMost(250L))
+        }
+    }
+
+    private fun buildOrderedIndices(total: Int, anchor: Int): List<Int> {
+        if (total <= 0) return emptyList()
+        val safeAnchor = anchor.coerceIn(0, total - 1)
+        val out = ArrayList<Int>(total)
+        val seen = BooleanArray(total)
+
+        val windowEnd = minOf(total, safeAnchor + sequentialSlots)
+        for (i in safeAnchor until windowEnd) {
+            if (!seen[i]) {
+                seen[i] = true
+                out.add(i)
+            }
+        }
+        for (i in 0 until total) {
+            if (!seen[i]) {
+                seen[i] = true
+                out.add(i)
+            }
+        }
+        return out
+    }
+
+    private fun estimateChapterPages(
+        chapter: SpineChapter,
+        settings: RflSettings,
+        viewportWidthDp: Int,
+        viewportHeightDp: Int
+    ): Int {
+        val fontScale = settings.fontSizeEm.effective().coerceAtLeast(0.5f)
+        val lineScale = settings.lineHeightEm.effective().coerceAtLeast(0.8f)
+        val faceAdvanceFactor = when (settings.fontFace.effective()) {
+            RflFontFace.JETBRAINS_MONO, RflFontFace.MONOSPACE -> 1.15f
+            RflFontFace.PLUS_JAKARTA -> 0.96f
+            else -> 1.0f
+        }
+        // PAGE mode is always horizontal pagination.
+        val isHorizontalPaginated = settings.displayMode == RflDisplayMode.PAGE
+        val cols = if (isHorizontalPaginated) settings.columns.coerceIn(1, 2) else 1
+
+        val mTop = settings.marginTopRem.effective()
+        val mBottom = if (settings.syncOppositeMargins) mTop else settings.marginBottomRem.effective()
+        val mLeft = settings.marginLeftRem.effective()
+        val mRight = if (settings.syncOppositeMargins) mLeft else settings.marginRightRem.effective()
+
+        val marginH = mLeft + mRight
+        val marginV = mTop + mBottom
+
+        val usableWidthDp = (viewportWidthDp - marginH * 16f).coerceAtLeast(140f)
+        val usableHeightDp = (viewportHeightDp - marginV * 16f).coerceAtLeast(200f)
+        val usableAreaRatio = (usableWidthDp / 360f) * (usableHeightDp / 640f)
+
+        val wordsPerPage = ((260f * usableAreaRatio * cols) /
+            (fontScale * faceAdvanceFactor * (lineScale / 1.4f)))
+            .coerceIn(60f, 1200f)
+
+        return ceil(max(1, chapter.estimatedWords) / wordsPerPage).toInt().coerceAtLeast(1)
+    }
+
+    private fun publishMeasurements(updated: List<ChapterMeasurement>) {
+        _measurements.value = updated
+        _totalPages.value = updated.sumOf { it.estimatedPages.coerceAtLeast(1) }.coerceAtLeast(1)
+        _measuredChaptersCount.value = updated.count { it.isLiveMeasured }
     }
 
     fun release() {

@@ -2,7 +2,6 @@ package krazy.books.reader.engine.reflowable
 
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
 
 object HtmlSplitter {
 
@@ -35,7 +34,7 @@ object HtmlSplitter {
     fun splitHtmlToChapters(
         rawHtml: String,
         fallbackTitle: String,
-        byteThreshold: Int = 256 * 1024
+        byteThreshold: Int = Int.MAX_VALUE
     ): List<Pair<String, String>> {
         val doc: Document = Jsoup.parse(rawHtml)
         val docTitle = doc.title().takeIf { it.isNotBlank() } ?: fallbackTitle
@@ -56,7 +55,8 @@ object HtmlSplitter {
                     currentBuf.clear()
                 }
                 if (containsH1) {
-                    val h1Text = (if (child.tagName().equals("h1", true)) child else child.selectFirst("h1"))?.text()?.trim()
+                    val h1Text = (if (child.tagName().equals("h1", true)) child else child.selectFirst("h1"))
+                        ?.text()?.trim()
                     if (!h1Text.isNullOrBlank()) currentTitle = h1Text.take(100)
                 }
                 currentBuf.append(child.outerHtml())
@@ -69,65 +69,8 @@ object HtmlSplitter {
             initialChunks.add(firstTitle to rawHtml)
         }
 
-        val safeThreshold = byteThreshold.coerceAtLeast(32 * 1024)
-        val finalChapters = mutableListOf<Pair<String, String>>()
-        for ((title, html) in initialChunks) {
-            if (html.toByteArray(Charsets.UTF_8).size <= safeThreshold) {
-                finalChapters.add(title to html)
-            } else {
-                finalChapters.addAll(splitOversizedChunk(title, headHtml, html, safeThreshold))
-            }
-        }
-        return finalChapters.ifEmpty { listOf(docTitle to rawHtml) }
-    }
-
-    private fun splitOversizedChunk(
-        baseTitle: String,
-        headHtml: String,
-        html: String,
-        thresholdBytes: Int
-    ): List<Pair<String, String>> {
-        val doc = Jsoup.parse(html)
-        val elements: List<Element> = doc.body()?.children()?.toList().orEmpty()
-        if (elements.size <= 1) {
-            val text = doc.body()?.text().orEmpty()
-            if (text.length < thresholdBytes) return listOf(baseTitle to html)
-            val result = mutableListOf<Pair<String, String>>()
-            var start = 0
-            var part = 1
-            while (start < text.length) {
-                val end = minOf(start + thresholdBytes / 2, text.length)
-                val slice = text.substring(start, end)
-                val partTitle = if (part == 1) baseTitle else "$baseTitle (Part $part)"
-                result.add(partTitle to wrapHtml(partTitle, headHtml, "<p>${escapeHtml(slice)}</p>"))
-                start = end
-                part++
-            }
-            return result
-        }
-
-        val out = mutableListOf<Pair<String, String>>()
-        val buf = StringBuilder()
-        var bufBytes = 0
-        var part = 1
-        for (el in elements) {
-            val elHtml = el.outerHtml()
-            val elBytes = elHtml.toByteArray(Charsets.UTF_8).size
-            if (bufBytes > 0 && bufBytes + elBytes > thresholdBytes) {
-                val partTitle = if (part == 1) baseTitle else "$baseTitle (Part $part)"
-                out.add(partTitle to wrapHtml(partTitle, headHtml, buf.toString()))
-                buf.clear()
-                bufBytes = 0
-                part++
-            }
-            buf.append(elHtml)
-            bufBytes += elBytes
-        }
-        if (buf.isNotEmpty()) {
-            val partTitle = if (part == 1) baseTitle else "$baseTitle (Part $part)"
-            out.add(partTitle to wrapHtml(partTitle, headHtml, buf.toString()))
-        }
-        return out
+        // No byte-size splitting threshold: preserve full chunks without splitting by byte count
+        return initialChunks.ifEmpty { listOf(docTitle to rawHtml) }
     }
 
     fun wrapHtml(title: String, headExtras: String, bodyContent: String): String {

@@ -221,6 +221,8 @@ class AudioPlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
     private var ttsQueuePlayer: TtsQueuePlayer? = null
+    private var stateJob: Job? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onCreate() {
         super.onCreate()
@@ -271,6 +273,14 @@ class AudioPlaybackService : MediaSessionService() {
             ttsQueuePlayer = ttsPlayer,
             session = mediaSession!!
         )
+
+        stateJob = serviceScope.launch {
+            AudioPlayerController.state.collect { state ->
+                val notif = buildStreamingNotification(state)
+                val notificationManager = getSystemService(NotificationManager::class.java)
+                notificationManager.notify(NOTIF_ID, notif)
+            }
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
@@ -281,6 +291,7 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        stateJob?.cancel()
         AudioPlayerController.detachSession()
         mediaSession?.release()
         mediaSession = null
@@ -427,6 +438,8 @@ object AudioPlayerController {
     fun playUri(context: Context, uri: Uri, title: String, startMs: Long = 0L, author: String = "") {
         appContext = context.applicationContext
         stopTtsInternal()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
         startAudioService(context)
         val isStreaming = uri.scheme?.startsWith("http") == true
         val exo = exoPlayer ?: ExoPlayer.Builder(context.applicationContext).build().also {
@@ -467,6 +480,8 @@ object AudioPlayerController {
         if (tracks.isEmpty()) return
         appContext = context.applicationContext
         stopTtsInternal()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
         startAudioService(context)
         val exo = exoPlayer ?: ExoPlayer.Builder(context.applicationContext).build().also {
             exoPlayer = it
@@ -595,6 +610,8 @@ object AudioPlayerController {
         val clampedQIdx = currentQueueIndex.coerceIn(0, effectiveQueue.lastIndex)
 
         exoPlayer?.pause()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
         startAudioService(context)
         ttsQueuePlayer?.let { mediaSession?.player = it }
 

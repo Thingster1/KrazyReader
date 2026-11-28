@@ -84,7 +84,7 @@ class BookCoverFetcher(
         val targetH = 360
         return when (format) {
             BookFormat.MOBI -> {
-                val res = MobiParser.extractMetadataOnly(resolver, uri, "cover")
+                val res = MobiParser.extractMetadataOnly(resolver, uri, "cover", context.cacheDir)
                 res.coverBytes?.let { decodeSampledBytes(it, targetW, targetH) }
             }
             BookFormat.PDF, BookFormat.XPS -> {
