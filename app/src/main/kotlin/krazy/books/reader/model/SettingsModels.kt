@@ -78,6 +78,9 @@ enum class RflBackgroundType {
     IMAGE
 }
 
+@Serializable
+enum class RflWallpaperMode { NONE, DIRECT, ADAPTIVE }
+
 /**
  * By default ONLY fontFace and fontSizeEm belong to the user (useBookValue = false);
  * all spacing, indent, and margins belong to the book (useBookValue = true).
@@ -107,7 +110,10 @@ data class RflSettings(
     val chapterByteThresholdKb: Int = 256,
     val backgroundType: RflBackgroundType = RflBackgroundType.SOLID,
     val backgroundColorHex: Long = 0xFFFFFFFF,
-    val backgroundImageUri: String = ""
+    val backgroundImageUri: String = "",
+    val wallpaperPresetId: String = "",
+    val wallpaperCustomUri: String = "",
+    val wallpaperMode: RflWallpaperMode = RflWallpaperMode.NONE
 ) {
     fun primaryBgColorHex(): Long = when (backgroundType) {
         RflBackgroundType.TEXTURE_PAPER -> 0xFFFBFBFD

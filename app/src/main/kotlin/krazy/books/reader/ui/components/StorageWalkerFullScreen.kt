@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Refresh
@@ -51,6 +52,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +100,8 @@ fun StorageWalkerFullScreen(
     title: String,
     onFilePicked: (Uri) -> Unit = {},
     onFolderPicked: (Uri) -> Unit = {},
+    onFilesPicked: (List<Uri>) -> Unit = {},
+    onFoldersPicked: (List<Uri>) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -109,6 +113,9 @@ fun StorageWalkerFullScreen(
     var activeDevice by remember { mutableStateOf<MountedStorageDevice?>(null) }
     var currentDir by remember { mutableStateOf<File?>(null) }
     var showAllFiles by remember { mutableStateOf(mode == StorageWalkerMode.PICK_ANY_FILE) }
+    var multiSelect by remember { mutableStateOf(false) }
+    val selectedFiles = remember { mutableStateListOf<File>() }
+    val selectedDirs = remember { mutableStateListOf<File>() }
 
     val legacyPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -148,6 +155,11 @@ fun StorageWalkerFullScreen(
     }
 
     val current = currentDir ?: activeDevice?.rootDir ?: Environment.getExternalStorageDirectory()
+
+    LaunchedEffect(current) {
+        selectedFiles.clear()
+        selectedDirs.clear()
+    }
     val entries = remember(current, refreshTick, showAllFiles, mode) {
         val raw = runCatching { current.listFiles()?.toList().orEmpty() }.getOrDefault(emptyList())
         val dirs = raw
@@ -219,6 +231,18 @@ fun StorageWalkerFullScreen(
                         onClick = { showAllFiles = !showAllFiles }
                     )
                 }
+                KrazyOutlinedChip(
+                    label = "Multi",
+                    selected = multiSelect,
+                    onClick = {
+                        multiSelect = !multiSelect
+                        if (!multiSelect) {
+                            selectedFiles.clear()
+                            selectedDirs.clear()
+                        }
+                    },
+                    modifier = Modifier.testTag("walker_multi_toggle")
+                )
                 IconButton(onClick = { refreshTick++ }) {
                     Icon(Icons.Default.Refresh, contentDescription = "Refresh directory")
                 }
@@ -357,14 +381,26 @@ fun StorageWalkerFullScreen(
                 }
 
                 items(dirs, key = { it.absolutePath }) { dir ->
+                    val isSelected = selectedDirs.contains(dir)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { currentDir = dir }
+                            .clickable {
+                                if (mode.isFolderSelection() && multiSelect) {
+                                    if (isSelected) selectedDirs.remove(dir) else selectedDirs.add(dir)
+                                } else {
+                                    currentDir = dir
+                                }
+                            }
                             .testTag("walker_dir_${dir.name}"),
                         shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            if (isSelected) 2.dp else 1.dp,
+                            if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline
+                        )
                     ) {
                         Row(
                             modifier = Modifier
@@ -373,7 +409,7 @@ fun StorageWalkerFullScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                Icons.Default.Folder,
+                                if (isSelected) Icons.Default.Check else Icons.Default.Folder,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
@@ -383,7 +419,7 @@ fun StorageWalkerFullScreen(
                                 val subCount = runCatching { dir.list()?.size ?: 0 }.getOrDefault(0)
                                 Text("$subCount items", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            if (mode.isFolderSelection()) {
+                            if (mode.isFolderSelection() && !multiSelect) {
                                 OutlinedButton(
                                     onClick = { onFolderPicked(Uri.fromFile(dir)) },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -397,14 +433,26 @@ fun StorageWalkerFullScreen(
 
                 items(files, key = { it.absolutePath }) { file ->
                     val fmt = BookFormat.fromExtension(file.extension)
+                    val isSelected = selectedFiles.contains(file)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onFilePicked(Uri.fromFile(file)) }
+                            .clickable {
+                                if (multiSelect) {
+                                    if (isSelected) selectedFiles.remove(file) else selectedFiles.add(file)
+                                } else {
+                                    onFilePicked(Uri.fromFile(file))
+                                }
+                            }
                             .testTag("walker_file_${file.name}"),
                         shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            if (isSelected) 2.dp else 1.dp,
+                            if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline
+                        )
                     ) {
                         Row(
                             modifier = Modifier
@@ -413,9 +461,11 @@ fun StorageWalkerFullScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                Icons.AutoMirrored.Filled.InsertDriveFile,
+                                if (isSelected) Icons.Default.Check
+                                else Icons.AutoMirrored.Filled.InsertDriveFile,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary
+                                tint = if (isSelected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.secondary
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -433,6 +483,45 @@ fun StorageWalkerFullScreen(
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Bold
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (multiSelect) {
+                val selectedCount = if (mode.isFolderSelection()) selectedDirs.size else selectedFiles.size
+                if (selectedCount > 0) {
+                    Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "$selectedCount selected",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(onClick = {
+                                selectedFiles.clear()
+                                selectedDirs.clear()
+                            }) {
+                                Text("Clear")
+                            }
+                            Button(
+                                onClick = {
+                                    if (mode.isFolderSelection()) {
+                                        onFoldersPicked(selectedDirs.map { Uri.fromFile(it) })
+                                    } else {
+                                        onFilesPicked(selectedFiles.map { Uri.fromFile(it) })
+                                    }
+                                },
+                                modifier = Modifier.testTag("walker_add_selected_button")
+                            ) {
+                                Text(if (mode.isFolderSelection()) "Mount Selected" else "Add Selected")
                             }
                         }
                     }

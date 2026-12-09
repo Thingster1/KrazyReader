@@ -33,7 +33,7 @@ object ChmParser {
                 throw ReaderException.CorruptArchive("Missing ITSF signature")
             }
 
-            val scanLimit = minOf(size, 4L * 1024 * 1024).toInt()
+            val scanLimit = size.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
             val buf = ByteBuffer.allocate(scanLimit)
             ch.position(0)
             while (buf.hasRemaining()) {

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,7 +53,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -71,6 +76,7 @@ import krazy.books.reader.model.Locator
 import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.QuickStat
 import krazy.books.reader.model.ReaderException
+import krazy.books.reader.model.RflWallpaperMode
 import krazy.books.reader.model.ToolbarAppearanceMode
 import krazy.books.reader.model.ViewerCategory
 import krazy.books.reader.services.audio.AudioPlayerController
@@ -143,11 +149,7 @@ class ReaderActivity : FragmentActivity() {
             lifecycleScope.launch {
                 app.settingsRepository.updateLibrarySettings { s ->
                     val list = if (uriStr in s.customWallpaperUris) s.customWallpaperUris else s.customWallpaperUris + uriStr
-                    s.copy(
-                        bgMode = LibraryBgMode.IMAGE_ADAPTIVE,
-                        bgImageUri = uriStr,
-                        customWallpaperUris = list
-                    )
+                    s.copy(customWallpaperUris = list)
                 }
                 app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
                 activeHostFlow.value?.applySettings()
@@ -204,6 +206,9 @@ class ReaderActivity : FragmentActivity() {
             var companionInitialTab by remember { mutableStateOf(CompanionTab.BOOKMARKS) }
             var showKmcSheet by remember { mutableStateOf(false) }
             var selectedTextPopup by remember { mutableStateOf<String?>(null) }
+            var selectionRect by remember { mutableStateOf<RectF?>(null) }
+            var readerWidthPx by remember { mutableStateOf(0) }
+            val density = LocalDensity.current
             var dictLookupQuery by remember { mutableStateOf("") }
             var dictResultsPopup by remember { mutableStateOf<List<DictionaryDefinition>?>(null) }
             var dictContextMenuTarget by remember { mutableStateOf<DictionaryDefinition?>(null) }
@@ -246,7 +251,11 @@ class ReaderActivity : FragmentActivity() {
                 syncedViewerBgHex = rflSettings.primaryBgColorHex()
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onGloballyPositioned { readerWidthPx = it.size.width }
+                    ) {
                         when {
                             isLoading -> {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -361,6 +370,10 @@ class ReaderActivity : FragmentActivity() {
                                         onTapRight = onNext,
                                         onSelectionChanged = { txt ->
                                             selectedTextPopup = txt.takeIf { it.isNotBlank() }
+                                            if (txt.isBlank()) selectionRect = null
+                                        },
+                                        onSelectionRectChanged = { rect ->
+                                            selectionRect = rect
                                         },
                                         onExternalLink = { url ->
                                             val launched = BrowserBridge.openExternalUrl(this@ReaderActivity, url)
@@ -419,7 +432,7 @@ class ReaderActivity : FragmentActivity() {
                                         selectedText = sel,
                                         hasEditableInputFocus = false,
                                         onCopy = { copyToClipboard(it); inAppNotice = "Copied selection" },
-                                        onHighlight = { excerpt ->
+                                        onHighlight = { excerpt, colorHex ->
                                             lifecycleScope.launch {
                                                 val bId = currentBookFlow.value?.id ?: return@launch
                                                 app.database.companionDao().insertBookmark(
@@ -428,6 +441,7 @@ class ReaderActivity : FragmentActivity() {
                                                         locatorJson = json.encodeToString(locator),
                                                         chapterTitle = locator.chapterTitle,
                                                         excerpt = excerpt,
+                                                        highlightColorHex = colorHex,
                                                         isBookmark = false
                                                     )
                                                 )
@@ -440,10 +454,33 @@ class ReaderActivity : FragmentActivity() {
                                                 dictResultsPopup = app.dictionaryEngine.lookup(dictLookupQuery)
                                             }
                                         },
-                                        onDismiss = { selectedTextPopup = null },
+                                        onDismiss = {
+                                            selectedTextPopup = null
+                                            selectionRect = null
+                                        },
                                         modifier = Modifier
-                                            .align(Alignment.TopCenter)
-                                            .padding(top = 84.dp)
+                                            .align(Alignment.TopStart)
+                                            .offset {
+                                                val rect = selectionRect
+                                                val menuWidthDp = 236f
+                                                if (rect == null) {
+                                                    val center = readerWidthPx / 2f -
+                                                        with(density) { menuWidthDp.dp.toPx() } / 2f
+                                                    IntOffset(
+                                                        center.toInt().coerceAtLeast(0),
+                                                        with(density) { 84.dp.roundToPx() }
+                                                    )
+                                                } else {
+                                                    val containerDp = with(density) { readerWidthPx.toDp().value }
+                                                    val xDp = (rect.centerX() - menuWidthDp / 2f)
+                                                        .coerceIn(8f, (containerDp - menuWidthDp - 8f).coerceAtLeast(8f))
+                                                    val yDp = (rect.top - 72f).coerceAtLeast(8f)
+                                                    IntOffset(
+                                                        with(density) { xDp.dp.roundToPx() },
+                                                        with(density) { yDp.dp.roundToPx() }
+                                                    )
+                                                }
+                                            }
                                     )
                                 }
 
@@ -643,6 +680,7 @@ class ReaderActivity : FragmentActivity() {
                                                     triggerPdfReflow()
                                                 },
                                                 onImportDictionary = {
+                                                    showSettingsSheet = false
                                                     readerWalkerPurpose = "dict"
                                                     readerWalkerMode = StorageWalkerMode.PICK_ANY_FILE
                                                 },
@@ -950,6 +988,18 @@ class ReaderActivity : FragmentActivity() {
                                     }
                                     readerWalkerMode = null
                                 },
+                                onFilesPicked = { uris ->
+                                    if (readerWalkerPurpose == "dict" && uris.isNotEmpty()) {
+                                        lifecycleScope.launch {
+                                            val pending = uris.map { uri ->
+                                                uri to (FormatSniffer.resolveDisplayName(contentResolver, uri) ?: "dict.ifo")
+                                            }
+                                            app.dictionaryEngine.importDictionaryUris(pending)
+                                            inAppNotice = "Imported ${uris.size} dictionary file(s)"
+                                        }
+                                    }
+                                    readerWalkerMode = null
+                                },
                                 onDismiss = { readerWalkerMode = null }
                             )
                         }
@@ -1138,16 +1188,16 @@ class ReaderActivity : FragmentActivity() {
 
     private fun applyWallpaperPreset(preset: WallpaperPreset, action: WallpaperApplyAction) {
         lifecycleScope.launch {
-            when (action) {
-                WallpaperApplyAction.PAGE_BACKGROUND -> {
-                    app.settingsRepository.updateLibrarySettings {
-                        it.copy(
-                            selectedWallpaperPreset = preset.id,
-                            bgImageUri = "",
-                            bgMode = LibraryBgMode.IMAGE_DIRECT
-                        )
-                    }
+            if (action == WallpaperApplyAction.PAGE_BACKGROUND || action == WallpaperApplyAction.BOTH) {
+                app.settingsRepository.updateRflSettings {
+                    it.copy(
+                        wallpaperMode = RflWallpaperMode.DIRECT,
+                        wallpaperPresetId = preset.id,
+                        wallpaperCustomUri = ""
+                    )
                 }
+            }
+            when (action) {
                 WallpaperApplyAction.APP_THEME -> {
                     app.settingsRepository.updateLibrarySettings {
                         it.copy(
@@ -1168,19 +1218,24 @@ class ReaderActivity : FragmentActivity() {
                     }
                     app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
                 }
-                WallpaperApplyAction.REMOVE -> Unit
+                WallpaperApplyAction.PAGE_BACKGROUND, WallpaperApplyAction.REMOVE -> Unit
             }
+            activeHostFlow.value?.applySettings()
         }
     }
 
     private fun applyCustomWallpaper(uriStr: String, action: WallpaperApplyAction) {
         lifecycleScope.launch {
-            when (action) {
-                WallpaperApplyAction.PAGE_BACKGROUND -> {
-                    app.settingsRepository.updateLibrarySettings {
-                        it.copy(bgImageUri = uriStr, bgMode = LibraryBgMode.IMAGE_DIRECT)
-                    }
+            if (action == WallpaperApplyAction.PAGE_BACKGROUND || action == WallpaperApplyAction.BOTH) {
+                app.settingsRepository.updateRflSettings {
+                    it.copy(
+                        wallpaperMode = RflWallpaperMode.DIRECT,
+                        wallpaperCustomUri = uriStr,
+                        wallpaperPresetId = ""
+                    )
                 }
+            }
+            when (action) {
                 WallpaperApplyAction.APP_THEME -> {
                     app.settingsRepository.updateLibrarySettings {
                         it.copy(bgImageUri = uriStr, bgMode = LibraryBgMode.IMAGE_ADAPTIVE)
@@ -1199,8 +1254,15 @@ class ReaderActivity : FragmentActivity() {
                         val nextActive = if (s.bgImageUri == uriStr) "" else s.bgImageUri
                         s.copy(customWallpaperUris = updated, bgImageUri = nextActive)
                     }
+                    app.settingsRepository.updateRflSettings { rfl ->
+                        if (rfl.wallpaperCustomUri == uriStr) {
+                            rfl.copy(wallpaperCustomUri = "", wallpaperMode = RflWallpaperMode.NONE)
+                        } else rfl
+                    }
                 }
+                WallpaperApplyAction.PAGE_BACKGROUND -> Unit
             }
+            activeHostFlow.value?.applySettings()
         }
     }
 

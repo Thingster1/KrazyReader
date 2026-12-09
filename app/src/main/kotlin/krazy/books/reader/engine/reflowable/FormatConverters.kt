@@ -100,7 +100,7 @@ object FormatConverters {
         tagName().substringAfter(':').lowercase(Locale.ROOT)
 
     fun convertFb2(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
-        val bytes = BoundedStreams.readBoundedBytes(input, 24 * 1024 * 1024)
+        val bytes = BoundedStreams.readUnboundedBytes(input)
         val doc = Jsoup.parse(ByteArrayInputStream(bytes), null, "", JsoupXmlParser.xmlParser())
 
         val titleInfo = doc.allElements.firstOrNull { it.localTagName() == "title-info" }
@@ -242,9 +242,9 @@ object FormatConverters {
                 if (entry.isDirectory) continue
                 val name = entry.path
                 if (name == "word/document.xml") {
-                    docXml = zf.read(entry, 16 * 1024 * 1024)
+                    docXml = zf.read(entry, Int.MAX_VALUE)
                 } else if (name.startsWith("word/media/")) {
-                    resources[name] = zf.read(entry, 8 * 1024 * 1024)
+                    resources[name] = zf.read(entry, Int.MAX_VALUE)
                 }
             }
         }
@@ -280,15 +280,15 @@ object FormatConverters {
         val resources = LinkedHashMap<String, ByteArray>()
         var contentXml: ByteArray? = null
         if (isFodt) {
-            contentXml = BoundedStreams.readBoundedBytes(input, 16 * 1024 * 1024)
+            contentXml = BoundedStreams.readUnboundedBytes(input)
         } else {
             SevenZipArchives.openInputStream(input, cacheDir, "odt_").use { zf ->
                 for (entry in zf.entries) {
                     if (entry.isDirectory) continue
                     if (entry.path == "content.xml") {
-                        contentXml = zf.read(entry, 16 * 1024 * 1024)
+                        contentXml = zf.read(entry, Int.MAX_VALUE)
                     } else if (entry.path.startsWith("Pictures/")) {
-                        resources[entry.path] = zf.read(entry, 8 * 1024 * 1024)
+                        resources[entry.path] = zf.read(entry, Int.MAX_VALUE)
                     }
                 }
             }
@@ -320,7 +320,7 @@ object FormatConverters {
     }
 
     fun convertMhtml(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
-        val raw = String(BoundedStreams.readBoundedBytes(input, 16 * 1024 * 1024), Charsets.UTF_8)
+        val raw = String(BoundedStreams.readUnboundedBytes(input), Charsets.UTF_8)
         val boundaryMatch = Regex("boundary=\"?([^\"\\r\\n;]+)\"?", RegexOption.IGNORE_CASE).find(raw)
         val resources = LinkedHashMap<String, ByteArray>()
         var mainHtml: String? = null
@@ -361,7 +361,7 @@ object FormatConverters {
     }
 
     fun convertRtf(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
-        val raw = String(BoundedStreams.readBoundedBytes(input, 8 * 1024 * 1024), Charsets.ISO_8859_1)
+        val raw = String(BoundedStreams.readUnboundedBytes(input), Charsets.ISO_8859_1)
         val textOut = StringBuilder()
         var depth = 0
         var skipGroupDepth = Int.MAX_VALUE
@@ -425,7 +425,7 @@ object FormatConverters {
     }
 
     fun convertMarkdown(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
-        val raw = BoundedStreams.readBoundedBytes(input, 8 * 1024 * 1024).toString(Charsets.UTF_8)
+        val raw = BoundedStreams.readUnboundedBytes(input).toString(Charsets.UTF_8)
         val renderedBody = MarkdownRenderer.toHtml(raw)
         val wrapped = HtmlSplitter.wrapHtml(fallbackTitle, "", renderedBody)
         val chapters = HtmlSplitter.splitHtmlToChapters(wrapped, fallbackTitle, byteThreshold)
@@ -434,7 +434,7 @@ object FormatConverters {
     }
 
     fun convertCsv(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
-        val text = BoundedStreams.readBoundedBytes(input, 8 * 1024 * 1024).toString(Charsets.UTF_8)
+        val text = BoundedStreams.readUnboundedBytes(input).toString(Charsets.UTF_8)
         val rows = parseCsvRows(text)
         val sb = StringBuilder("<h1>${HtmlSplitter.escapeHtml(fallbackTitle)}</h1><table style='width:100%;border-collapse:collapse;'>")
         rows.forEachIndexed { rIdx, cols ->

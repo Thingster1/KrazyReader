@@ -173,7 +173,7 @@ class FxlDocumentEngine(
 
     private fun openSvgWithMuPdfOrFallback(fallbackTitle: String) {
         val raw = resolver.openInputStream(uri)?.use {
-            BoundedStreams.readBoundedBytes(it, 16 * 1024 * 1024).toString(Charsets.UTF_8)
+            BoundedStreams.readUnboundedBytes(it).toString(Charsets.UTF_8)
         } ?: throw ReaderException.CorruptArchive("Cannot read SVG stream")
         svgRawText = extractXmlText(raw)
 

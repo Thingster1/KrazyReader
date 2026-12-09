@@ -1,19 +1,14 @@
 package krazy.books.reader.services.audio
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.annotation.OptIn
-import androidx.core.app.NotificationCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -29,7 +24,6 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import krazy.books.reader.R
 import krazy.books.reader.model.AudioSettings
 import krazy.books.reader.model.AudioSkipUnit
 import krazy.books.reader.ui.library.LibraryActivity
@@ -221,12 +215,9 @@ class AudioPlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
     private var ttsQueuePlayer: TtsQueuePlayer? = null
-    private var stateJob: Job? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onCreate() {
         super.onCreate()
-        ensureNotificationChannel()
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -273,64 +264,17 @@ class AudioPlaybackService : MediaSessionService() {
             ttsQueuePlayer = ttsPlayer,
             session = mediaSession!!
         )
-
-        stateJob = serviceScope.launch {
-            AudioPlayerController.state.collect { state ->
-                val notif = buildStreamingNotification(state)
-                val notificationManager = getSystemService(NotificationManager::class.java)
-                notificationManager.notify(NOTIF_ID, notif)
-            }
-        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIF_ID, buildStreamingNotification(AudioPlayerController.state.value))
-        return super.onStartCommand(intent, flags, startId)
-    }
-
     override fun onDestroy() {
-        stateJob?.cancel()
         AudioPlayerController.detachSession()
         mediaSession?.release()
         mediaSession = null
         exoPlayer?.release()
         exoPlayer = null
         super.onDestroy()
-    }
-
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val mgr = getSystemService(NotificationManager::class.java)
-            mgr.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ID,
-                    "Krazy Media & TTS Playback",
-                    NotificationManager.IMPORTANCE_LOW
-                )
-            )
-        }
-    }
-
-    private fun buildStreamingNotification(state: AudioPlaybackState): Notification {
-        val status = when {
-            state.isTtsActive && state.author.isNotBlank() -> state.author
-            state.isStreaming -> "Streaming"
-            state.isPlaying -> "Playing"
-            else -> "Paused"
-        }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(state.title)
-            .setContentText(status)
-            .setOngoing(state.isPlaying)
-            .build()
-    }
-
-    companion object {
-        private const val CHANNEL_ID = "krazy_audio_playback"
-        private const val NOTIF_ID = 4102
     }
 }
 
@@ -427,11 +371,7 @@ object AudioPlayerController {
     private fun startAudioService(context: Context) {
         runCatching {
             val intent = Intent(context, AudioPlaybackService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            context.startService(intent)
         }
     }
 

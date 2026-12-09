@@ -34,6 +34,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.net.URLDecoder
+import java.nio.charset.Charset
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -60,7 +61,7 @@ data class CustomFontEntry(
  * - Fonts Folder discovery & direct disk / DocumentFile serving (TTF/OTF/TTC/OTC/WOFF/WOFF2/EOT)
  * - CSS multi-column horizontal pagination (#kb-clip / #kb-flow) with explicit px layout (paginator-inline geometry),
  *   retry on zero-size, and scrolled fallback if columns never form
- * - PAGE display mode is always horizontal pagination
+ * - PAGE display mode is always horizontal pagination; the book's forced page/column breaks are neutralised
  * - Configurable CSS hyphenation, anchor/progress seeking, and document.fonts recalculation
  */
 class ReflowableBookEngine(
@@ -86,6 +87,33 @@ class ReflowableBookEngine(
 
     private val chapterHtmlCache = LinkedHashMap<Int, String>(8, 0.75f, true)
 
+    // Small bounded cache of decoded assets. WebView re-requests the same images
+    // on every chapter re-entry; caching them avoids a second archive extraction
+    // (and the transient failures that came with concurrent extraction).
+    private val assetByteCache = LinkedHashMap<String, ByteArray>(32, 0.75f, true)
+    private var assetByteCacheSize = 0L
+    private val assetByteCacheLock = Any()
+    private val maxAssetCacheBytes = 32L * 1024L * 1024L
+    private val maxCachedAssetBytes = 4 * 1024 * 1024
+
+    private fun cachedAsset(key: String): ByteArray? =
+        synchronized(assetByteCacheLock) { assetByteCache[key] }
+
+    private fun cacheAsset(key: String, bytes: ByteArray) {
+        if (bytes.size > maxCachedAssetBytes) return
+        synchronized(assetByteCacheLock) {
+            assetByteCache[key]?.let { assetByteCacheSize -= it.size }
+            assetByteCache[key] = bytes
+            assetByteCacheSize += bytes.size
+            val iterator = assetByteCache.entries.iterator()
+            while (assetByteCacheSize > maxAssetCacheBytes && iterator.hasNext()) {
+                val entry = iterator.next()
+                assetByteCacheSize -= entry.value.size
+                iterator.remove()
+            }
+        }
+    }
+
     var metadata: BookMetadata = BookMetadata(title = "Book", format = format)
         private set
     var chapters: List<SpineChapter> = emptyList()
@@ -96,6 +124,17 @@ class ReflowableBookEngine(
         private set
 
     companion object {
+        private const val ASSET_ORIGIN = "https://appassets.androidplatform.net/book/"
+        private val CSS_URL_RE = Regex(
+            """url\(\s*(['"]?)([^'")]+?)\1\s*\)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val srcTags = setOf(
+            "img", "image", "source", "video", "audio", "iframe",
+            "embed", "track", "input"
+        )
+        private val srcsetTags = setOf("img", "source")
+
         private val fontExtensions = setOf("ttf", "otf", "ttc", "woff", "woff2", "eot", "otc")
 
         private fun formatCssForExtension(ext: String): String = when (ext.lowercase(Locale.ROOT)) {
@@ -247,7 +286,7 @@ class ReflowableBookEngine(
             }
             BookFormat.HTML, BookFormat.XHTML -> {
                 val raw = resolver.openInputStream(uri)?.use {
-                    it.readBytes().toString(Charsets.UTF_8)
+                    decodeHtmlBytes(it.readBytes())
                 } ?: throw ReaderException.CorruptArchive("Cannot read HTML stream")
                 val title = HtmlSplitter.extractXhtmlTitle(raw) ?: fallbackName
                 val split = HtmlSplitter.splitHtmlToChapters(raw, title, noLimit)
@@ -357,7 +396,7 @@ class ReflowableBookEngine(
             chapterHtmlCache[chapterIndex] ?: run {
                 val loaded = chapter.inlineHtml ?: run {
                     val zf = epubArchive
-                    if (zf != null) readZipEntry(zf, chapter.assetPath)?.toString(Charsets.UTF_8).orEmpty()
+                    if (zf != null) readZipEntry(zf, chapter.assetPath)?.let { decodeHtmlBytes(it) }.orEmpty()
                     else ""
                 }
                 chapterHtmlCache[chapterIndex] = loaded
@@ -370,7 +409,15 @@ class ReflowableBookEngine(
         }
 
         prefetchNextChapter(chapterIndex + 1)
-        return buildInjectedChapterHtml(rawHtml, settings, allowBookJs, targetContrastRatio, eyeComfort)
+        return buildInjectedChapterHtml(
+            rawHtml, chapter.assetPath, settings, allowBookJs, targetContrastRatio, eyeComfort
+        )
+    }
+
+    fun assetBaseForChapter(chapterIndex: Int): String {
+        val href = chapters.getOrNull(chapterIndex)?.assetPath.orEmpty()
+        val dir = normalizeRelativePath(href).substringBeforeLast('/', "")
+        return if (dir.isEmpty()) ASSET_ORIGIN else ASSET_ORIGIN + dir + "/"
     }
 
     suspend fun getChapterPlainText(chapterIndex: Int): String {
@@ -378,7 +425,7 @@ class ReflowableBookEngine(
         val rawHtml = ioMutex.withLock {
             chapterHtmlCache[chapterIndex] ?: chapter.inlineHtml ?: run {
                 val zf = epubArchive
-                if (zf != null) readZipEntry(zf, chapter.assetPath)?.toString(Charsets.UTF_8).orEmpty() else ""
+                if (zf != null) readZipEntry(zf, chapter.assetPath)?.let { decodeHtmlBytes(it) }.orEmpty() else ""
             }
         }
         return extractReadablePlainText(rawHtml)
@@ -398,7 +445,7 @@ class ReflowableBookEngine(
             ioMutex.withLock {
                 if (!chapterHtmlCache.containsKey(nextIndex)) {
                     val zf = epubArchive ?: return@withLock
-                    val loaded = readZipEntry(zf, next.assetPath)?.toString(Charsets.UTF_8) ?: return@withLock
+                    val loaded = readZipEntry(zf, next.assetPath)?.let { decodeHtmlBytes(it) } ?: return@withLock
                     chapterHtmlCache[nextIndex] = loaded
                 }
             }
@@ -407,6 +454,7 @@ class ReflowableBookEngine(
 
     private fun buildInjectedChapterHtml(
         rawHtml: String,
+        chapterHref: String,
         settings: RflSettings,
         allowBookJs: Boolean,
         targetContrastRatio: Float = 7.0f,
@@ -416,6 +464,7 @@ class ReflowableBookEngine(
         if (!allowBookJs) {
             doc.select("script").remove()
         }
+        rewriteChapterResourceUrls(doc, chapterHref)
 
         val effectiveLang = settings.hyphenationLanguage.ifBlank { metadata.language.ifBlank { "en" } }
         doc.selectFirst("html")?.attr("lang", effectiveLang)
@@ -432,6 +481,16 @@ class ReflowableBookEngine(
             eyeComfort = eyeComfort
         )
         val isRfxl = metadata.isFixedLayoutRfxl
+
+        // Books often ship their own viewport (fixed width or initial-scale) which
+        // makes the layout viewport wider than the WebView, so text spills past the
+        // right margin in PAGE mode. Pin reflowable documents to device width.
+        if (!isRfxl) {
+            doc.select("meta[name=viewport]").remove()
+            doc.head().appendElement("meta")
+                .attr("name", "viewport")
+                .attr("content", "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no")
+        }
 
         val fontSizeEm = settings.fontSizeEm.effective()
         val lineHeightEm = settings.lineHeightEm.effective()
@@ -507,7 +566,10 @@ class ReflowableBookEngine(
         val isHorizontalPaginated = !isRfxl && settings.displayMode == RflDisplayMode.PAGE
 
         val bodyEl = doc.body()
-        if (!isRfxl && bodyEl != null && doc.getElementById("kb-clip") == null) {
+        // Horizontal paged mode uses <body> directly as the multi-column pager (mirrors
+        // KrazySuite's BooksReaderActivity). Page 1 is then visible from CSS alone even if the
+        // JS bridge is delayed or blocked. Only scroll mode needs the clip/flow wrapper.
+        if (!isRfxl && !isHorizontalPaginated && bodyEl != null && doc.getElementById("kb-clip") == null) {
             val bodyChildrenHtml = bodyEl.html()
             bodyEl.html("<div id=\"kb-clip\"><div id=\"kb-flow\">$bodyChildrenHtml</div></div>")
         }
@@ -532,44 +594,39 @@ class ReflowableBookEngine(
         } else if (isHorizontalPaginated) {
             val padHRem = mLeft + mRight
             val padVRem = mTop + mBottom
-            // CSS here is only the pre-JS fallback; the bridge script overrides it with explicit px.
-            // column-width = size/cols - gap - 1px (paginator-inline geometry) so the column count is never short.
+            // <body> is the multi-column pager (mirrors KrazySuite). column-width = 100vw - padH
+            // and column-gap = padH, so exactly one page-wide column fits inside the padding and
+            // every further column overflows to the right. Page stride therefore equals 100vw.
+            // Page 1 renders from this CSS alone, before any JS/message bridging runs.
             """
             $fontFaceCss
-            html, body {
-                width: 100vw !important;
-                height: 100vh !important;
+            html {
                 margin: 0 !important;
                 padding: 0 !important;
-                overflow: hidden !important;
-                background-color: $primaryBg !important;
-                color: $textHexCss !important;
-                -webkit-text-fill-color: $textHexCss !important;
-            }
-            #kb-clip {
-                position: relative !important;
                 width: 100vw !important;
                 height: 100vh !important;
                 overflow: hidden !important;
-                margin: 0 !important;
-                padding: 0 !important;
-                box-sizing: border-box !important;
                 background-color: $primaryBg !important;
             }
-            #kb-flow {
-                display: block !important;
+            body {
+                margin: 0 !important;
+                padding: ${mTop}rem ${mRight}rem ${mBottom}rem ${mLeft}rem !important;
                 box-sizing: border-box !important;
                 width: 100vw !important;
-                height: calc(100vh - ${padVRem}rem) !important;
-                margin: ${mTop}rem 0 ${mBottom}rem 0 !important;
-                padding: 0 ${mRight}rem 0 ${mLeft}rem !important;
-                column-width: calc(100vw / $colsCfg - ${padHRem}rem - 1px) !important;
-                -webkit-column-width: calc(100vw / $colsCfg - ${padHRem}rem - 1px) !important;
+                height: 100vh !important;
+                overflow: visible !important;
+                column-width: calc(100vw - ${padHRem}rem) !important;
+                -webkit-column-width: calc(100vw - ${padHRem}rem) !important;
                 column-gap: ${padHRem}rem !important;
                 -webkit-column-gap: ${padHRem}rem !important;
                 column-fill: auto !important;
                 -webkit-column-fill: auto !important;
-                background-color: transparent !important;
+                transform-origin: 0 0 !important;
+                -webkit-transform-origin: 0 0 !important;
+                will-change: transform;
+                backface-visibility: hidden;
+                background-color: $primaryBg !important;
+                background-image: none !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 $fontFamilyRule
@@ -579,38 +636,67 @@ class ReflowableBookEngine(
                 overflow-wrap: break-word !important;
                 word-wrap: break-word !important;
             }
-            #kb-flow p, #kb-flow li, #kb-flow blockquote, #kb-flow div, #kb-flow section, #kb-flow article {
+            body *, body *::before, body *::after {
+                break-before: auto !important;
+                break-after: auto !important;
+                page-break-before: auto !important;
+                page-break-after: auto !important;
+                column-span: none !important;
+            }
+            body p, body li, body blockquote, body div, body section, body article {
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 ${if (fontFace != RflFontFace.BOOK_DEFAULT) "font-family: inherit !important;" else ""}
             }
-            $fontInheritCss
-            #kb-flow p {
+            ${if (fontFace != RflFontFace.BOOK_DEFAULT) "body *:not(pre):not(code):not(kbd):not(samp) { font-family: inherit !important; }" else ""}
+            body p {
                 margin-top: 0 !important;
                 margin-bottom: ${paraSpacingEm}em !important;
                 text-indent: ${paraIndentEm}em !important;
-                break-inside: auto;
+                break-inside: auto !important;
             }
-            #kb-flow h1, #kb-flow h2, #kb-flow h3, #kb-flow h4, #kb-flow h5, #kb-flow h6 {
+            /* Drop caps (and normal typography) expect the first paragraph to be
+               flush with the margin; forcing an indent on it pushed the line of
+               text into the floated initial letter. */
+            body p:first-of-type,
+            body p[class*="drop" i],
+            body p[class*="first" i],
+            body [class*="dropcap" i] p:first-child,
+            body [class*="drop-cap" i] p:first-child {
+                text-indent: 0 !important;
+            }
+            /* Fixed-width wrappers inside many EPUBs caused the column to be
+               wider than the page, painting text over the right margin. */
+            html, body {
+                max-width: 100vw !important;
+            }
+            body > div, body > section, body > article, body > main, body > table {
+                max-width: 100% !important;
+                box-sizing: border-box !important;
+            }
+            body table {
+                max-width: 100% !important;
+            }
+            body h1, body h2, body h3, body h4, body h5, body h6 {
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
-                break-after: avoid;
-                page-break-after: avoid;
+                break-after: avoid !important;
+                page-break-after: avoid !important;
             }
-            #kb-flow img, #kb-flow svg, #kb-flow video {
+            body img, body svg, body video {
                 max-width: 100% !important;
                 max-height: calc(100vh - ${padVRem + 1f}rem) !important;
                 width: auto !important;
                 height: auto !important;
-                break-inside: avoid;
-                page-break-inside: avoid;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
             }
-            #kb-flow pre, #kb-flow code {
-                white-space: pre-wrap;
-                overflow-wrap: anywhere;
-                break-inside: avoid;
+            body pre, body code {
+                white-space: pre-wrap !important;
+                overflow-wrap: anywhere !important;
+                break-inside: avoid !important;
             }
-            #kb-flow a[href] {
+            body a[href] {
                 color: $linkHexCss !important;
                 -webkit-text-fill-color: $linkHexCss !important;
                 text-decoration: underline !important;
@@ -682,179 +768,150 @@ class ReflowableBookEngine(
         }
 
         val horizontalModeFlag = if (isHorizontalPaginated) "true" else "false"
-        // ASCII only inside this script. Layout mirrors paginator-inline: explicit px, trunc'd column width,
-        // gap = left+right margins so one page stride == viewport width.
-        // The red #kb-dbg strip is a temporary diagnostic: delete dbg() and its calls once pages show.
         val bridgeScript = """
             <script>
             (function() {
+                if (window.__krazyReaderInstalled) return;
+                window.__krazyReaderInstalled = true;
                 window.__krazyHorizontalMode = $horizontalModeFlag;
                 window.__krazyPageIndex = 0;
-                var CFG = {cols: $colsCfg, mt: $mTop, mb: $mBottom, ml: $mLeft, mr: $mRight};
-                var tries = 0;
-                var fellBack = false;
+                window.__krazyCols = $colsCfg;
+                var __measureTimer = 0;
 
-                function clipEl() { return document.getElementById('kb-clip'); }
-                function flowEl() { return document.getElementById('kb-flow') || document.body; }
-                function viewW() { return window.innerWidth || document.documentElement.clientWidth || 0; }
-                function viewH() { return window.innerHeight || document.documentElement.clientHeight || 0; }
-                function put(el, k, v) { el.style.setProperty(k, v, 'important'); }
+                var CFG = { mt: $mTop, mb: $mBottom, ml: $mLeft, mr: $mRight };
+                function viewW() { return window.innerWidth || document.documentElement.clientWidth || 1; }
+                function viewH() { return window.innerHeight || document.documentElement.clientHeight || 1; }
+                function put(el, k, v) { try { el.style.setProperty(k, v, 'important'); } catch (e) {} }
                 function remPx() {
                     var fs = 16;
                     try { fs = parseFloat(window.getComputedStyle(document.documentElement).fontSize) || 16; } catch (e) {}
                     return fs;
                 }
-                function notify(idx, total) {
-                    if (window.KrazyBridge && window.KrazyBridge.onSubPageChanged) {
-                        window.KrazyBridge.onSubPageChanged(idx, total);
-                    }
-                }
-                function dbg(msg) {
-                    var d = document.getElementById('kb-dbg');
-                    if (!d) {
-                        d = document.createElement('div');
-                        d.id = 'kb-dbg';
-                        d.style.cssText = 'position:fixed;left:0;top:0;z-index:99999;background:#c00;color:#fff;font:11px monospace;padding:2px 4px;pointer-events:none;';
-                        document.body.appendChild(d);
-                    }
-                    d.textContent = msg;
-                }
 
-                function applyLayout() {
-                    if (!window.__krazyHorizontalMode || fellBack) return false;
-                    var clip = clipEl();
-                    var flow = flowEl();
+                // Apply explicit pixel geometry so the multi-column fragmentainer is exactly the
+                // viewport height. Without this, a bad vh resolution or a book stylesheet override
+                // collapses the column height to a single line and text spills sideways forever.
+                function applyBodyLayout() {
+                    if (!window.__krazyHorizontalMode) return false;
+                    var b = document.body;
+                    if (!b) return false;
                     var w = viewW();
                     var h = viewH();
-                    if (!clip || flow === document.body || w < 50 || h < 50) return false;
+                    if (w < 50 || h < 50) return false;
                     var rem = remPx();
                     var ml = CFG.ml * rem, mr = CFG.mr * rem, mt = CFG.mt * rem, mb = CFG.mb * rem;
                     var gap = ml + mr;
-                    var colW = Math.max(40, Math.floor(w / CFG.cols - gap));
-                    put(clip, 'width', w + 'px');
-                    put(clip, 'height', h + 'px');
-                    put(flow, 'box-sizing', 'border-box');
-                    put(flow, 'width', w + 'px');
-                    put(flow, 'height', Math.max(40, h - mt - mb) + 'px');
-                    put(flow, 'margin', mt + 'px 0 ' + mb + 'px 0');
-                    put(flow, 'padding', '0 ' + mr + 'px 0 ' + ml + 'px');
-                    put(flow, 'column-width', colW + 'px');
-                    put(flow, '-webkit-column-width', colW + 'px');
-                    put(flow, 'column-gap', gap + 'px');
-                    put(flow, '-webkit-column-gap', gap + 'px');
-                    put(flow, 'column-fill', 'auto');
-                    put(flow, '-webkit-column-fill', 'auto');
+                    var colW = Math.max(40, w - gap);
+                    var de = document.documentElement;
+                    put(de, 'width', w + 'px');
+                    put(de, 'height', h + 'px');
+                    put(de, 'overflow', 'hidden');
+                    put(b, 'box-sizing', 'border-box');
+                    put(b, 'display', 'block');
+                    put(b, 'float', 'none');
+                    put(b, 'margin', '0');
+                    put(b, 'padding', mt + 'px ' + mr + 'px ' + mb + 'px ' + ml + 'px');
+                    put(b, 'width', w + 'px');
+                    put(b, 'height', h + 'px');
+                    put(b, 'overflow', 'visible');
+                    put(b, 'column-count', 'auto');
+                    put(b, '-webkit-column-count', 'auto');
+                    put(b, 'column-width', colW + 'px');
+                    put(b, '-webkit-column-width', colW + 'px');
+                    put(b, 'column-gap', gap + 'px');
+                    put(b, '-webkit-column-gap', gap + 'px');
+                    put(b, 'column-fill', 'auto');
+                    put(b, '-webkit-column-fill', 'auto');
                     return true;
                 }
 
-                function contentRightPx() {
-                    var f = flowEl();
-                    var clip = clipEl();
-                    var best = Math.max(clip ? clip.scrollWidth : 0, f.scrollWidth || 0);
+                function notify(idx, total) {
                     try {
-                        var base = f.getBoundingClientRect().left;
-                        var range = document.createRange();
-                        range.selectNodeContents(f);
-                        var rects = range.getClientRects();
-                        for (var i = 0; i < rects.length; i++) {
-                            var r = rects[i];
-                            if (r.width > 0 || r.height > 0) {
-                                var rel = r.right - base;
-                                if (rel > best) best = rel;
-                            }
+                        if (window.KrazyBridge && window.KrazyBridge.onSubPageChanged) {
+                            window.KrazyBridge.onSubPageChanged(idx | 0, Math.max(1, total | 0));
                         }
                     } catch (e) {}
-                    return best;
                 }
 
-                window.krazyTotalSubPages = function() {
-                    if (!window.__krazyHorizontalMode) return 1;
-                    var pw = Math.max(viewW(), 100);
-                    return Math.max(1, Math.ceil((contentRightPx() - 4) / pw));
-                };
-
-                function layoutBroken(total) {
-                    var f = flowEl();
-                    var r = f.getBoundingClientRect();
-                    if (r.height < 1 || r.width < 1) return true;
-                    var hasText = ((f.textContent || '').replace(/\s+/g, '')).length > 0;
-                    return hasText && total <= 1 && (f.scrollHeight - f.clientHeight) > 8;
+                function strideWidth() {
+                    try {
+                        var cs = window.getComputedStyle(document.body);
+                        var cw = parseFloat(cs.columnWidth) || 0;
+                        var gap = parseFloat(cs.columnGap) || 0;
+                        if (cw > 0) return cw + gap;
+                    } catch (e) {}
+                    return viewW();
                 }
 
-                function fallbackToScrolled() {
-                    if (fellBack) return;
-                    fellBack = true;
-                    window.__krazyHorizontalMode = false;
-                    var de = document.documentElement;
+                function totalColumnWidth() {
                     var b = document.body;
-                    var clip = clipEl();
-                    var f = flowEl();
-                    put(de, 'overflow', 'auto'); put(de, 'height', 'auto'); put(de, 'width', '100%');
-                    put(b, 'overflow', 'visible'); put(b, 'height', 'auto'); put(b, 'width', '100%');
-                    if (clip) {
-                        put(clip, 'overflow', 'visible'); put(clip, 'height', 'auto'); put(clip, 'width', '100%');
-                    }
-                    put(f, 'height', 'auto'); put(f, 'width', 'auto');
-                    put(f, 'column-width', 'auto'); put(f, '-webkit-column-width', 'auto');
-                    put(f, 'column-gap', 'normal'); put(f, 'transform', 'none');
-                    dbg('FELL BACK to scrolled');
-                    notify(0, 1);
+                    if (!b) return 0;
+                    var w = Math.max(b.scrollWidth || 0, b.offsetWidth || 0);
+                    try {
+                        var box = b.getBoundingClientRect();
+                        var kids = b.children || [];
+                        for (var i = 0; i < kids.length; i++) {
+                            var r = kids[i].getBoundingClientRect();
+                            var right = r.right - box.left;
+                            if (right > w) w = right;
+                        }
+                    } catch (e) {}
+                    return w;
                 }
 
-                window.krazyGoSubPage = function(idx) {
-                    if (!window.__krazyHorizontalMode) return false;
-                    var total = window.krazyTotalSubPages();
-                    var clamped = Math.max(0, Math.min(Math.floor(Number(idx) || 0), total - 1));
-                    window.__krazyPageIndex = clamped;
-                    var f = flowEl();
-                    if (f) {
-                        var offset = clamped * viewW();
-                        f.style.transform = clamped > 0 ? ('translateX(' + (-offset) + 'px)') : 'translateX(0px)';
-                    }
-                    notify(clamped, total);
-                    return true;
-                };
+                function countPages() {
+                    if (!window.__krazyHorizontalMode) return 1;
+                    var stride = strideWidth();
+                    if (!(stride > 0)) stride = viewW();
+                    var sw = totalColumnWidth();
+                    if (sw <= 0) return 1;
+                    return Math.max(1, Math.round(sw / stride));
+                }
 
-                window.krazyGoToProgress = function(fraction) {
-                    if (!window.__krazyHorizontalMode) return false;
-                    var total = window.krazyTotalSubPages();
-                    var clampedFrac = Math.max(0, Math.min(1, Number(fraction) || 0));
-                    var targetIdx = Math.min(total - 1, Math.floor(clampedFrac * total));
-                    return window.krazyGoSubPage(targetIdx);
-                };
+                function clampPage(n, total) {
+                    var t = Math.max(1, total | 0);
+                    return Math.max(0, Math.min(t - 1, n | 0));
+                }
+
+                function applyPage(idx, total) {
+                    var b = document.body;
+                    if (!b) return;
+                    if (window.__krazyHorizontalMode) {
+                        var stride = strideWidth();
+                        var x = idx > 0 ? (-idx * stride) : 0;
+                        b.style.transform = 'translateX(' + x + 'px)';
+                        b.style.webkitTransform = 'translateX(' + x + 'px)';
+                    }
+                    notify(idx, total);
+                }
 
                 window.krazyMeasure = function() {
                     if (!window.__krazyHorizontalMode) {
-                        if (!fellBack) dbg('horizontal=false fb=' + fellBack);
+                        notify(0, 1);
                         return 1;
                     }
-                    var ok = applyLayout();
-                    var total = window.krazyTotalSubPages();
-                    if (ok) {
-                        tries++;
-                        if (tries >= 4 && layoutBroken(total)) {
-                            fallbackToScrolled();
-                            return 1;
-                        }
-                    }
-                    if (window.__krazyPageIndex >= total) {
-                        window.__krazyPageIndex = Math.max(0, total - 1);
-                    }
-                    window.krazyGoSubPage(window.__krazyPageIndex);
-                    var f = flowEl();
-                    dbg('h=true ' + viewW() + 'x' + viewH() + ' ok=' + ok +
-                        ' cw=' + window.getComputedStyle(f).columnWidth +
-                        ' sh=' + f.scrollHeight + '/' + f.clientHeight +
-                        ' total=' + total + ' kids=' + f.children.length +
-                        ' txt=' + (f.textContent || '').length);
+                    applyBodyLayout();
+                    var total = countPages();
+                    window.__krazyPageIndex = clampPage(window.__krazyPageIndex, total);
+                    applyPage(window.__krazyPageIndex, total);
                     return total;
+                };
+
+                window.krazyGoSubPage = function(idx) {
+                    if (!window.__krazyHorizontalMode) return false;
+                    var total = countPages();
+                    window.__krazyPageIndex = clampPage(idx, total);
+                    applyPage(window.__krazyPageIndex, total);
+                    return true;
                 };
 
                 window.krazyNextSubPage = function() {
                     if (!window.__krazyHorizontalMode) return false;
-                    var total = window.krazyTotalSubPages();
+                    var total = countPages();
                     if (window.__krazyPageIndex + 1 < total) {
-                        return window.krazyGoSubPage(window.__krazyPageIndex + 1);
+                        window.__krazyPageIndex += 1;
+                        applyPage(window.__krazyPageIndex, total);
+                        return true;
                     }
                     return false;
                 };
@@ -862,17 +919,28 @@ class ReflowableBookEngine(
                 window.krazyPrevSubPage = function() {
                     if (!window.__krazyHorizontalMode) return false;
                     if (window.__krazyPageIndex > 0) {
-                        return window.krazyGoSubPage(window.__krazyPageIndex - 1);
+                        var total = countPages();
+                        window.__krazyPageIndex -= 1;
+                        applyPage(window.__krazyPageIndex, total);
+                        return true;
                     }
                     return false;
                 };
 
+                window.krazyGoToProgress = function(fraction) {
+                    if (!window.__krazyHorizontalMode) return false;
+                    var total = countPages();
+                    var frac = Math.max(0, Math.min(1, Number(fraction) || 0));
+                    return window.krazyGoSubPage(Math.min(total - 1, Math.floor(frac * total)));
+                };
+
                 window.krazyExtractVisiblePageText = function(includeCode) {
-                    var root = flowEl() || document.body;
+                    var root = document.body;
+                    if (!root) return '';
                     var selector = includeCode ? 'h1,h2,h3,h4,p,li,blockquote,pre,code' : 'h1,h2,h3,h4,p,li,blockquote';
                     var blocks = root.querySelectorAll(selector);
-                    var w = Math.max(viewW(), 100);
-                    var h = Math.max(viewH(), 100);
+                    var vw = Math.max(viewW(), 100);
+                    var vh = Math.max(viewH(), 100);
                     var visible = [];
                     for (var i = 0; i < blocks.length; i++) {
                         var el = blocks[i];
@@ -882,13 +950,13 @@ class ReflowableBookEngine(
                         if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) continue;
                         var rect = el.getBoundingClientRect();
                         if (rect.width > 0 && rect.height > 0 &&
-                            rect.right > 0 && rect.left < w &&
-                            rect.bottom > 0 && rect.top < h) {
+                            rect.right > 0 && rect.left < vw &&
+                            rect.bottom > 0 && rect.top < vh) {
                             var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
                             if (t.length > 0) visible.push(t);
                         }
                     }
-                    if (visible.length === 0 && root) {
+                    if (visible.length === 0) {
                         var clone = root.cloneNode(true);
                         var bad = clone.querySelectorAll('script,style,pre,code,noscript,svg');
                         for (var j = 0; j < bad.length; j++) bad[j].remove();
@@ -897,64 +965,100 @@ class ReflowableBookEngine(
                     return visible.join('. ');
                 };
 
-                function notifySel() {
-                    var sel = window.getSelection();
-                    var text = sel ? sel.toString().trim() : '';
-                    if (window.KrazyBridge) {
-                        window.KrazyBridge.onSelectionChanged(text);
-                    }
+                function scheduleMeasure() {
+                    clearTimeout(__measureTimer);
+                    __measureTimer = setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 60);
                 }
-                document.addEventListener('selectionchange', notifySel);
-                document.addEventListener('touchend', function() { setTimeout(notifySel, 60); }, { passive: true });
-                document.addEventListener('contextmenu', function() { setTimeout(notifySel, 60); });
-                document.addEventListener('click', function(e) {
-                    var target = e.target.closest('a');
-                    if (target && target.getAttribute('href')) {
-                        var href = target.getAttribute('href');
-                        if (window.KrazyBridge) {
-                            e.preventDefault();
-                            window.KrazyBridge.onLinkClicked(href);
+
+                function reportSelection() {
+                    try {
+                        var sel = window.getSelection();
+                        var text = sel ? sel.toString().trim() : '';
+                        if (window.KrazyBridge) window.KrazyBridge.onSelectionChanged(text);
+                        if (window.KrazyBridge && sel && sel.rangeCount > 0) {
+                            var r = sel.getRangeAt(0).getBoundingClientRect();
+                            if (text) window.KrazyBridge.onSelectionRect(r.left, r.top, r.right, r.bottom);
                         }
-                    }
+                    } catch (e) {}
+                }
+                document.addEventListener('selectionchange', reportSelection);
+                document.addEventListener('touchend', function() { setTimeout(reportSelection, 60); }, { passive: true });
+                document.addEventListener('click', function(e) {
+                    try {
+                        var target = e.target.closest('a');
+                        if (target && target.getAttribute('href')) {
+                            var href = target.getAttribute('href');
+                            if (window.KrazyBridge) {
+                                e.preventDefault();
+                                window.KrazyBridge.onLinkClicked(href);
+                            }
+                        }
+                    } catch (err) {}
                 }, true);
 
-                var clipNode = clipEl();
-                if (clipNode) {
-                    // The UA may scroll an overflow:hidden clip on focus/selection; we page by transform only.
-                    clipNode.addEventListener('scroll', function() {
-                        if (clipNode.scrollLeft !== 0) clipNode.scrollLeft = 0;
+                function bindImage(img) {
+                    if (!img || img.__kkBound) return;
+                    img.__kkBound = true;
+                    var retries = 0;
+                    img.addEventListener('load', function() { scheduleMeasure(); });
+                    img.addEventListener('error', function() {
+                        // A failed asset request is often transient (concurrent
+                        // extraction or a slow font/image); retry before giving up.
+                        var src = img.getAttribute('src');
+                        if (retries < 2 && src) {
+                            retries++;
+                            setTimeout(function() {
+                                try { img.setAttribute('src', src); } catch (e) {}
+                            }, 200 * retries);
+                        }
+                        scheduleMeasure();
+                    });
+                    if (img.complete) scheduleMeasure();
+                }
+                function bindAllImages() {
+                    var imgs = document.querySelectorAll('img');
+                    for (var i = 0; i < imgs.length; i++) bindImage(imgs[i]);
+                }
+                bindAllImages();
+                if (window.MutationObserver) {
+                    var imageObserver = new MutationObserver(function(mutations) {
+                        var changed = false;
+                        for (var i = 0; i < mutations.length; i++) {
+                            if (mutations[i].type === 'attributes') { changed = true; continue; }
+                            var nodes = mutations[i].addedNodes || [];
+                            for (var j = 0; j < nodes.length; j++) {
+                                var node = nodes[j];
+                                if (node.nodeType !== 1) continue;
+                                if (node.tagName === 'IMG') { bindImage(node); changed = true; }
+                                else if (node.querySelectorAll) {
+                                    var nested = node.querySelectorAll('img');
+                                    for (var k = 0; k < nested.length; k++) { bindImage(nested[k]); changed = true; }
+                                }
+                            }
+                        }
+                        if (changed) scheduleMeasure();
+                    });
+                    imageObserver.observe(document.documentElement || document.body, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['src', 'srcset']
                     });
                 }
-
-                var imgs = document.querySelectorAll('img');
-                for (var i = 0; i < imgs.length; i++) {
-                    if (!imgs[i].complete) {
-                        imgs[i].addEventListener('load', function() { setTimeout(function() { window.krazyMeasure(); }, 40); });
-                        imgs[i].addEventListener('error', function() { setTimeout(function() { window.krazyMeasure(); }, 40); });
-                    }
-                }
-
                 if (document.fonts) {
-                    if (document.fonts.ready) {
-                        document.fonts.ready.then(function() {
-                            setTimeout(function() { window.krazyMeasure(); }, 40);
-                        });
-                    }
-                    if (document.fonts.addEventListener) {
-                        document.fonts.addEventListener('loadingdone', function() {
-                            setTimeout(function() { window.krazyMeasure(); }, 40);
-                        });
-                    }
+                    if (document.fonts.ready) document.fonts.ready.then(function() { scheduleMeasure(); });
+                    if (document.fonts.addEventListener) document.fonts.addEventListener('loadingdone', function() { scheduleMeasure(); });
                 }
                 window.addEventListener('load', function() {
-                    setTimeout(function() { window.krazyMeasure(); }, 40);
-                    setTimeout(function() { window.krazyMeasure(); }, 250);
+                    scheduleMeasure();
+                    setTimeout(scheduleMeasure, 250);
+                    setTimeout(scheduleMeasure, 800);
                 });
-                window.addEventListener('resize', function() { setTimeout(function() { window.krazyMeasure(); }, 50); });
-                setTimeout(function() { window.krazyMeasure(); }, 80);
-                setTimeout(function() { window.krazyMeasure(); }, 300);
-                setTimeout(function() { window.krazyMeasure(); }, 800);
-                setTimeout(function() { window.krazyMeasure(); }, 1500);
+                window.addEventListener('resize', function() { scheduleMeasure(); });
+
+                setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 80);
+                setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 300);
+                setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 900);
             })();
             </script>
         """.trimIndent()
@@ -964,10 +1068,146 @@ class ReflowableBookEngine(
         return doc.outerHtml()
     }
 
+    /**
+     * Rewrites every relative resource reference in the chapter against the
+     * chapter's own location inside the book, producing absolute asset URLs.
+     *
+     * Without this, an XHTML chapter such as `OEBPS/Text/chapter1.xhtml` that
+     * references `../Images/foo.jpg` was requested from the asset root as
+     * `/book/../Images/foo.jpg`, so only images that happened to sit at the
+     * archive root (usually just a few tiny icons) ever loaded.
+     */
+    private fun rewriteChapterResourceUrls(doc: org.jsoup.nodes.Document, chapterHref: String) {
+        val chapterDir = normalizeRelativePath(chapterHref).substringBeforeLast('/', "")
+        for (el in doc.allElements) {
+            val tag = el.localTagName()
+
+            if (tag in srcTags && el.hasAttr("src")) {
+                val value = el.attr("src")
+                if (value.isNotBlank()) el.attr("src", toAssetUrl(value, chapterDir))
+            }
+
+            if (tag in srcsetTags && el.hasAttr("srcset")) {
+                el.attr("srcset", rewriteSrcset(el.attr("srcset"), chapterDir))
+            }
+
+            if (tag == "image") {
+                if (el.hasAttr("xlink:href")) {
+                    el.attr("xlink:href", toAssetUrl(el.attr("xlink:href"), chapterDir))
+                }
+                if (el.hasAttr("href")) {
+                    el.attr("href", toAssetUrl(el.attr("href"), chapterDir))
+                }
+            }
+
+            if (tag == "link" && el.hasAttr("href")) {
+                val isStylesheet = el.attr("rel")
+                    .split(Regex("\\s+"))
+                    .any { it.equals("stylesheet", ignoreCase = true) }
+                if (isStylesheet) {
+                    el.attr("href", toAssetUrl(el.attr("href"), chapterDir))
+                }
+            }
+
+            if (el.hasAttr("style")) {
+                val style = el.attr("style")
+                if (style.contains("url(", ignoreCase = true)) {
+                    el.attr("style", rewriteCssUrls(style, chapterDir))
+                }
+            }
+        }
+
+        for (styleEl in doc.select("style")) {
+            val css = runCatching { styleEl.data() }.getOrNull().orEmpty()
+            if (css.contains("url(", ignoreCase = true)) {
+                styleEl.text(rewriteCssUrls(css, chapterDir))
+            }
+        }
+    }
+
+    private fun toAssetUrl(raw: String, baseDir: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return raw
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("http://") || lower.startsWith("https://") ||
+            lower.startsWith("data:") || lower.startsWith("blob:") ||
+            lower.startsWith("file:") || lower.startsWith("mailto:") ||
+            lower.startsWith("tel:") || lower.startsWith("javascript:") ||
+            lower.startsWith("about:") || lower.startsWith("//") ||
+            trimmed.startsWith("#") ||
+            trimmed.startsWith(ASSET_ORIGIN) || trimmed.startsWith("krazy/")
+        ) return raw
+
+        val fragment = trimmed.substringAfter('#', "")
+        val withoutFragment = trimmed.substringBefore('#')
+        val query = withoutFragment.substringAfter('?', "")
+        val pathPart = withoutFragment.substringBefore('?')
+        val resolved = resolveAssetPath(baseDir, pathPart)
+        if (resolved.isEmpty()) return raw
+
+        val suffix = if (query.isNotEmpty()) "?$query" else ""
+        val base = ASSET_ORIGIN + resolved + suffix
+        return if (fragment.isNotEmpty()) "$base#$fragment" else base
+    }
+
+    private fun resolveAssetPath(baseDir: String, rawPath: String): String {
+        val clean = rawPath.replace('\\', '/')
+        val combined = when {
+            clean.startsWith("/") -> clean
+            baseDir.isEmpty() -> clean
+            else -> "$baseDir/$clean"
+        }
+        val stack = ArrayDeque<String>()
+        for (part in combined.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (stack.isNotEmpty()) stack.removeLast()
+                else -> stack.addLast(part)
+            }
+        }
+        return stack.joinToString("/")
+    }
+
+    private fun rewriteSrcset(value: String, baseDir: String): String {
+        if (value.isBlank()) return value
+        if (value.contains("data:", ignoreCase = true)) return value
+        return value.split(',').joinToString(", ") { candidate ->
+            val trimmed = candidate.trim()
+            if (trimmed.isEmpty()) {
+                trimmed
+            } else {
+                val splitAt = trimmed.indexOfFirst { it.isWhitespace() }
+                if (splitAt < 0) {
+                    toAssetUrl(trimmed, baseDir)
+                } else {
+                    toAssetUrl(trimmed.substring(0, splitAt), baseDir) + trimmed.substring(splitAt)
+                }
+            }
+        }
+    }
+
+    private fun rewriteCssUrls(css: String, baseDir: String): String {
+        if (css.isEmpty() || !css.contains("url(", ignoreCase = true)) return css
+        return CSS_URL_RE.replace(css) { match ->
+            val quote = match.groupValues[1]
+            val url = match.groupValues[2]
+            "url($quote${toAssetUrl(url, baseDir)}$quote)"
+        }
+    }
+
     fun createAssetPathHandler(): WebViewAssetLoader.PathHandler {
-        // Binary responses: no charset, explicit 200 + CORS so fonts load regardless of the page origin.
+        // Binary responses: no charset, explicit 200 + CORS so images/fonts load
+        // regardless of the page origin. Matches the KrazySuite asset handler.
         fun binaryResponse(mime: String, stream: InputStream) = WebResourceResponse(
-            mime, null, 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), stream
+            mime,
+            null,
+            200,
+            "OK",
+            mapOf(
+                "Access-Control-Allow-Origin" to "*",
+                "Cache-Control" to "public, max-age=31536000, immutable"
+            ),
+            stream
         )
 
         return WebViewAssetLoader.PathHandler { path ->
@@ -1010,11 +1250,12 @@ class ReflowableBookEngine(
             if (fileBacked != null && fileBacked.isFile) {
                 val stream = runCatching { FileInputStream(fileBacked) }.getOrNull()
                 if (stream != null) {
-                    return@PathHandler WebResourceResponse(guessAssetMime(clean), "UTF-8", stream)
+                    return@PathHandler binaryResponse(guessAssetMime(clean), stream)
                 }
             }
 
-            val bytes = resourceMap[clean]
+            val bytes = cachedAsset(clean)
+                ?: resourceMap[clean]
                 ?: resourceMap[clean.substringAfterLast('/')]
                 ?: epubArchive?.let { zf ->
                     readZipEntry(zf, clean) ?: readZipEntry(zf, resolveOpfPath(clean))
@@ -1022,10 +1263,38 @@ class ReflowableBookEngine(
                 ?: return@PathHandler null
 
             val mime = guessAssetMime(clean)
+            if (mime != "text/css") cacheAsset(clean, bytes)
             if (mime == "application/javascript" && !isJsAllowedFlag) {
                 return@PathHandler WebResourceResponse("application/javascript", "UTF-8", ByteArrayInputStream(ByteArray(0)))
             }
-            WebResourceResponse(mime, "UTF-8", ByteArrayInputStream(bytes))
+
+            // Style sheets carry url(...) refs relative to their own location; rewrite
+            // them the same way chapter HTML is rewritten so CSS images/fonts resolve.
+            val served = if (mime == "text/css") {
+                val cssDir = clean.substringBeforeLast('/', "")
+                rewriteCssUrls(bytes.toString(Charsets.UTF_8), cssDir).toByteArray(Charsets.UTF_8)
+            } else {
+                bytes
+            }
+
+            val charset = when {
+                mime.startsWith("text/") -> "UTF-8"
+                mime == "application/javascript" -> "UTF-8"
+                mime == "application/json" -> "UTF-8"
+                mime.endsWith("+xml") || mime == "application/xml" -> "UTF-8"
+                else -> null
+            }
+            WebResourceResponse(
+                mime,
+                charset,
+                200,
+                "OK",
+                mapOf(
+                    "Access-Control-Allow-Origin" to "*",
+                    "Cache-Control" to "public, max-age=31536000, immutable"
+                ),
+                ByteArrayInputStream(served)
+            )
         }
     }
 
@@ -1055,8 +1324,26 @@ class ReflowableBookEngine(
             "png" -> "image/png"
             "gif" -> "image/gif"
             "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            "avif" -> "image/avif"
+            "apng" -> "image/apng"
             "svg" -> "image/svg+xml"
             "xhtml", "html", "htm" -> "application/xhtml+xml"
+            "xml", "opf", "ncx" -> "application/xml"
+            "json" -> "application/json"
+            "txt" -> "text/plain"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg", "oga" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "wav" -> "audio/wav"
+            "flac" -> "audio/flac"
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            "ogv" -> "video/ogg"
+            "mov" -> "video/quicktime"
+            "mkv" -> "video/x-matroska"
             else -> "application/octet-stream"
         }
     }
@@ -1083,6 +1370,31 @@ class ReflowableBookEngine(
         return runCatching { zf.read(entry, Int.MAX_VALUE) }.getOrNull()
     }
 
+    private fun decodeHtmlBytes(bytes: ByteArray, fallbackCharset: Charset = Charsets.UTF_8): String {
+        if (bytes.isEmpty()) return ""
+        val charset = when {
+            bytes.size >= 3 && bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() -> Charsets.UTF_8
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() &&
+                bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            else -> {
+                val head = bytes.copyOfRange(0, minOf(bytes.size, 2048))
+                    .toString(Charsets.ISO_8859_1)
+                val declared = Regex(
+                    """(?:charset\s*=\s*["']?([A-Za-z0-9_\-:.]+)|encoding\s*=\s*["']([^"']+)["'])""",
+                    RegexOption.IGNORE_CASE
+                ).find(head)
+                val name = declared?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    ?: declared?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+                if (name == null) fallbackCharset
+                else runCatching { Charset.forName(name.trim()) }.getOrDefault(fallbackCharset)
+            }
+        }
+        return bytes.toString(charset).removePrefix("\uFEFF")
+    }
+
     private fun resolveOpfPath(href: String): String {
         val rel = normalizeRelativePath(href)
         if (opfBaseDir.isBlank()) return rel
@@ -1094,7 +1406,7 @@ class ReflowableBookEngine(
         val bytes = readZipEntry(zf, path) ?: return null
         if (bytes.isEmpty()) return null
         return runCatching {
-            HtmlSplitter.extractXhtmlTitle(bytes.toString(Charsets.UTF_8))
+            HtmlSplitter.extractXhtmlTitle(decodeHtmlBytes(bytes))
         }.getOrNull()
     }
 
@@ -1185,7 +1497,7 @@ class ReflowableBookEngine(
     private fun parseOutlineTitles(bytes: ByteArray): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         runCatching {
-            val text = bytes.toString(Charsets.UTF_8)
+            val text = decodeHtmlBytes(bytes)
             val doc = Jsoup.parse(text)
             doc.select("a[href]").forEach { a ->
                 val rawHref = a.attr("href").substringBefore('#')
@@ -1220,6 +1532,10 @@ class ReflowableBookEngine(
         resourceMap.clear()
         mobiResourceFiles.clear()
         customFontRegistry.clear()
+        synchronized(assetByteCacheLock) {
+            assetByteCache.clear()
+            assetByteCacheSize = 0L
+        }
         runCatching { mobiAssetDir?.deleteRecursively() }
         mobiAssetDir = null
         runCatching { epubArchive?.close() }

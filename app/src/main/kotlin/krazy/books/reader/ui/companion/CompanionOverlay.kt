@@ -815,7 +815,7 @@ fun CompanionOverlay(
                                     ) {
                                         Column(modifier = Modifier.padding(14.dp)) {
                                             Text(
-                                                "${def.headword}  •  ${def.format.name}",
+                                                "${def.headword}  •  ${def.sourceName}",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 color = MaterialTheme.colorScheme.primary
                                             )
@@ -823,7 +823,7 @@ fun CompanionOverlay(
                                             Text(def.definition, style = MaterialTheme.typography.bodyMedium)
                                             Spacer(Modifier.height(4.dp))
                                             Text(
-                                                "Source: ${def.sourceName} (long-press for actions)",
+                                                "Dictionary: ${def.sourceName} (long-press for actions)",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )

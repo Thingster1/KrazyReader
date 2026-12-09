@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.LibraryAdd
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
@@ -230,7 +231,7 @@ class LibraryActivity : FragmentActivity() {
             ) { uris ->
                 if (uris.isNotEmpty()) {
                     kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                        for (uri in uris) {
+                        val pending = uris.map { uri ->
                             runCatching {
                                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
@@ -244,8 +245,9 @@ class LibraryActivity : FragmentActivity() {
                             if (name == "dictionary" && uri.lastPathSegment != null) {
                                 name = Uri.parse(uri.lastPathSegment).lastPathSegment ?: "dictionary"
                             }
-                            app.dictionaryEngine.importDictionaryUri(uri, name)
+                            uri to name
                         }
+                        app.dictionaryEngine.importDictionaryUris(pending)
                     }
                 }
             }
@@ -470,6 +472,13 @@ class LibraryActivity : FragmentActivity() {
                                         modifier = Modifier.testTag("library_kmc_button")
                                     ) {
                                         Icon(Icons.Default.LibraryMusic, contentDescription = "Open KMC Media Player")
+                                    }
+                                    KrazyTooltipIconButton(
+                                        tooltip = "Manage dictionaries",
+                                        onClick = { showDictionaryDialog = true },
+                                        modifier = Modifier.testTag("library_dictionary_button")
+                                    ) {
+                                        Icon(Icons.Default.MenuBook, contentDescription = "Manage dictionaries")
                                     }
                                     KrazyTooltipIconButton(
                                         tooltip = "Switch view layout",
@@ -1228,6 +1237,31 @@ class LibraryActivity : FragmentActivity() {
                                     }
                                     walkerRequest = null
                                 },
+                                onFilesPicked = { uris ->
+                                    uris.forEach { uri ->
+                                        when (walkerPurpose) {
+                                            "sdr_import" -> {
+                                                if (pendingSdrBook != null) {
+                                                    viewModel.importKoReaderSdr(pendingSdrBook!!, uri)
+                                                }
+                                            }
+                                            else -> viewModel.importBookUri(uri)
+                                        }
+                                    }
+                                    pendingSdrBook = null
+                                    walkerRequest = null
+                                },
+                                onFoldersPicked = { uris ->
+                                    uris.forEach { folderUri ->
+                                        val path = folderUri.path ?: folderUri.toString()
+                                        when (walkerPurpose) {
+                                            "kmc" -> viewModel.addKmcFolder(path)
+                                            "fonts" -> viewModel.setFontsFolder(path)
+                                            else -> viewModel.addWatchedFolder(folderUri)
+                                        }
+                                    }
+                                    walkerRequest = null
+                                },
                                 onDismiss = { walkerRequest = null }
                             )
                         }
@@ -1722,19 +1756,53 @@ private fun DictionaryManagementDialog(
                 if (dictionaries.isEmpty()) {
                     Text("No dictionaries loaded. Tap Add More to import StarDict, slob, MDict, or Babylon dictionary files.", style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    dictionaries.forEach { dict ->
+                    Text(
+                        "Lookup order follows this list from top to bottom. Disable a dictionary to keep it installed but exclude it from results.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    dictionaries.forEachIndexed { index, dict ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier.padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(dict.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                    Text("${dict.entryCount} entries", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        "${dict.entryCount} entries • ${dict.format.name.lowercase().replaceFirstChar { it.uppercase() }}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    enabled = index > 0,
+                                    onClick = { app.dictionaryEngine.moveDictionary(dict.id, -1) },
+                                    modifier = Modifier.testTag("dictionary_move_up_$index")
+                                ) {
+                                    Icon(Icons.Default.ArrowUpward, contentDescription = "Move up")
+                                }
+                                IconButton(
+                                    enabled = index < dictionaries.lastIndex,
+                                    onClick = { app.dictionaryEngine.moveDictionary(dict.id, 1) },
+                                    modifier = Modifier.testTag("dictionary_move_down_$index")
+                                ) {
+                                    Icon(Icons.Default.ArrowDownward, contentDescription = "Move down")
+                                }
+                                androidx.compose.material3.Switch(
+                                    checked = dict.enabled,
+                                    onCheckedChange = { app.dictionaryEngine.setEnabled(dict.id, it) },
+                                    modifier = Modifier.testTag("dictionary_enabled_$index")
+                                )
+                                IconButton(
+                                    onClick = { app.dictionaryEngine.removeDictionary(dict.id) },
+                                    modifier = Modifier.testTag("dictionary_remove_$index")
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Remove dictionary", tint = MaterialTheme.colorScheme.error)
                                 }
                             }
                         }

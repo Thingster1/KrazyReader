@@ -6,6 +6,7 @@ import android.net.Uri
 import android.webkit.WebView
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.comic.ComicArchiveReader
+import krazy.books.reader.engine.common.MemoryManager
 import krazy.books.reader.engine.fxl.FxlDocumentEngine
 import krazy.books.reader.engine.reflowable.ChapterMeasurer
 import krazy.books.reader.engine.reflowable.ReflowableBookEngine
@@ -163,6 +164,7 @@ class ReflowableViewerHost(
     var engine: ReflowableBookEngine? = null
         private set
     val chapterMeasurer = ChapterMeasurer()
+    val memory = MemoryManager()
 
     @Volatile
     var webViewRef: WebView? = null
@@ -185,11 +187,23 @@ class ReflowableViewerHost(
         eng.isJsAllowedFlag = settingsRepo.securitySettings.value.allowBookJs
         val (meta, tocList) = eng.open()
         engine = eng
+        memory.registerResource(eng) { it.close() }
         _metadata.value = meta
         _toc.value = tocList
         val targetChapter = (locator?.chapterIndex ?: 0).coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
         loadChapter(targetChapter, locator?.scrollOffsetRatio ?: 0f)
         chapterMeasurer.measureAll(eng.chapters, settingsRepo.rflSettings.value, 412, 860)
+    }
+
+    fun attachWebView(webView: WebView) {
+        webViewRef = webView
+        memory.registerWebView(webView)
+    }
+
+    fun detachWebView(webView: WebView) {
+        if (webViewRef === webView) webViewRef = null
+        memory.unregisterWebView(webView)
+        memory.safeDestroyWebView(webView)
     }
 
     suspend fun loadChapter(index: Int, scrollRatio: Float = 0f) {
@@ -333,9 +347,8 @@ class ReflowableViewerHost(
     override fun release() {
         clearCurlSnapshot()
         chapterMeasurer.release()
-        webViewRef?.destroy()
         webViewRef = null
-        engine?.close()
+        memory.destroy()
         engine = null
     }
 }

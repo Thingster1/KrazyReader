@@ -78,7 +78,7 @@ class ComicArchiveReader(
             for (entry in opened.entries) {
                 if (entry.isDirectory) continue
                 if (entry.path.endsWith("ComicInfo.xml", ignoreCase = true)) {
-                    comicInfoBytes = opened.read(entry, 512 * 1024)
+                    comicInfoBytes = opened.read(entry, Int.MAX_VALUE)
                 } else if (isImageEntry(entry.path)) {
                     allNames.add(entry.path)
                 }
@@ -237,7 +237,7 @@ class ComicArchiveReader(
     private fun readSingleEntryBytes(targetName: String): ByteArray? {
         val opened = archive ?: return null
         val entry = opened.find(targetName) ?: return null
-        return runCatching { opened.read(entry, 24 * 1024 * 1024) }.getOrNull()
+        return runCatching { opened.read(entry, Int.MAX_VALUE) }.getOrNull()
     }
 
     private fun isImageEntry(name: String): Boolean {

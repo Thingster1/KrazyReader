@@ -20,7 +20,8 @@ class WebViewJsInterface(
     private val onLink: (String) -> Unit,
     private val onTapAction: (String) -> Unit = {},
     private val onSwipeAction: (String) -> Unit = {},
-    private val onSubPageChangedCallback: (Int, Int) -> Unit = { _, _ -> }
+    private val onSubPageChangedCallback: (Int, Int) -> Unit = { _, _ -> },
+    private val onSelectionBounds: (android.graphics.RectF) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -28,6 +29,12 @@ class WebViewJsInterface(
     fun onSelectionChanged(text: String) {
         val cleaned = text.trim()
         mainHandler.post { onSelection(cleaned) }
+    }
+
+    @JavascriptInterface
+    fun onSelectionRect(left: Float, top: Float, right: Float, bottom: Float) {
+        val rect = android.graphics.RectF(left, top, right, bottom)
+        mainHandler.post { onSelectionBounds(rect) }
     }
 
     @JavascriptInterface

@@ -196,41 +196,14 @@ object PdfToEpubConverter {
             </package>
         """.trimIndent().toByteArray(Charsets.UTF_8)
 
-        java.io.FileOutputStream(outFile).use { fos ->
-            java.util.zip.ZipOutputStream(fos).use { zos ->
-                val mimeEntry = java.util.zip.ZipEntry("mimetype").apply {
-                    method = java.util.zip.ZipEntry.STORED
-                    size = mimeBytes.size.toLong()
-                    compressedSize = mimeBytes.size.toLong()
-                    val crc = java.util.zip.CRC32().apply { update(mimeBytes) }
-                    setCrc(crc.value)
-                }
-                zos.putNextEntry(mimeEntry)
-                zos.write(mimeBytes)
-                zos.closeEntry()
-
-                val containerEntry = java.util.zip.ZipEntry("META-INF/container.xml")
-                zos.putNextEntry(containerEntry)
-                zos.write(containerBytes)
-                zos.closeEntry()
-
-                for ((path, bytes, _) in chapterEntries) {
-                    val entry = java.util.zip.ZipEntry(path)
-                    zos.putNextEntry(entry)
-                    zos.write(bytes)
-                    zos.closeEntry()
-                }
-
-                val ncxEntry = java.util.zip.ZipEntry("OEBPS/toc.ncx")
-                zos.putNextEntry(ncxEntry)
-                zos.write(ncxBytes)
-                zos.closeEntry()
-
-                val opfEntry = java.util.zip.ZipEntry("OEBPS/content.opf")
-                zos.putNextEntry(opfEntry)
-                zos.write(opfBytes)
-                zos.closeEntry()
-            }
+        val entries = mutableListOf<SevenZipOutputItem>()
+        entries.add(SevenZipOutputItem("mimetype", mimeBytes))
+        entries.add(SevenZipOutputItem("META-INF/container.xml", containerBytes))
+        for ((path, bytes, _) in chapterEntries) {
+            entries.add(SevenZipOutputItem(path, bytes))
         }
+        entries.add(SevenZipOutputItem("OEBPS/toc.ncx", ncxBytes))
+        entries.add(SevenZipOutputItem("OEBPS/content.opf", opfBytes))
+        SevenZipArchives.writeZip(outFile, entries)
     }
 }

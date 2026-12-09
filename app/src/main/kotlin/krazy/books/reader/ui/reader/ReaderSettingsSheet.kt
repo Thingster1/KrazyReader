@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
@@ -117,6 +119,7 @@ fun ReaderSettingsSheet(
     librarySettings: LibrarySettings,
     onSettingsApplied: () -> Unit,
     onTriggerPdfReflow: () -> Unit,
+    onImportDictionary: () -> Unit,
     onPickFontsFolder: () -> Unit,
     onImportWallpaper: () -> Unit,
     onApplyWallpaperPreset: (WallpaperPreset, WallpaperApplyAction) -> Unit,
@@ -131,6 +134,20 @@ fun ReaderSettingsSheet(
     }
     var currentTab by remember(activeCategory) { mutableStateOf(defaultTab) }
     val scope = rememberCoroutineScope()
+
+    // Debounced RFL updates to avoid spamming repo/apply on every slider tick
+    val rflDebounceScope = rememberCoroutineScope()
+    var rflDebounceJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val debouncedRflUpdate: ((RflSettings) -> RflSettings) -> Unit = remember(settingsRepo) {
+        { transform ->
+            rflDebounceJob?.cancel()
+            rflDebounceJob = rflDebounceScope.launch {
+                kotlinx.coroutines.delay(220)
+                settingsRepo.updateRflSettings(transform)
+                onSettingsApplied()
+            }
+        }
+    }
 
     Surface(
         modifier = Modifier
@@ -192,12 +209,8 @@ fun ReaderSettingsSheet(
                 when (currentTab) {
                     SettingsFragmentTab.RFL -> RflSettingsFragment(
                         rfl = rflSettings,
-                        onUpdate = { transform ->
-                            scope.launch {
-                                settingsRepo.updateRflSettings(transform)
-                                onSettingsApplied()
-                            }
-                        },
+                        onUpdate = debouncedRflUpdate,
+                        onImportDictionary = onImportDictionary,
                         onPickFontsFolder = onPickFontsFolder
                     )
                     SettingsFragmentTab.FXL -> FxlSettingsFragment(
@@ -227,6 +240,7 @@ fun ReaderSettingsSheet(
                     SettingsFragmentTab.PAGE -> PageAppearanceAndAnimationFragment(
                         animation = animationSettings,
                         toolbar = toolbarSettings,
+                        rfl = rflSettings,
                         librarySettings = librarySettings,
                         onUpdateAnimation = { t ->
                             scope.launch {
@@ -258,6 +272,7 @@ fun ReaderSettingsSheet(
 private fun RflSettingsFragment(
     rfl: RflSettings,
     onUpdate: ((RflSettings) -> RflSettings) -> Unit,
+    onImportDictionary: () -> Unit,
     onPickFontsFolder: () -> Unit
 ) {
     val context = LocalContext.current
@@ -265,7 +280,22 @@ private fun RflSettingsFragment(
         ReflowableBookEngine.discoverCustomFonts(context, rfl.fontsFolderPath)
     }
 
-    Text("Typography", style = MaterialTheme.typography.titleMedium)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Typography", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+        Text(
+            if (rfl.fontFace.useBookValue) "Book" else "User",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Switch(
+            checked = rfl.fontFace.useBookValue,
+            onCheckedChange = { b -> onUpdate { it.copy(fontFace = it.fontFace.copy(useBookValue = b)) } },
+            modifier = Modifier.testTag("rfl_usebook_font_face")
+        )
+    }
 
     Row(
         modifier = Modifier
@@ -281,7 +311,8 @@ private fun RflSettingsFragment(
                     onUpdate {
                         it.copy(fontFace = it.fontFace.copy(useBookValue = false, userValue = face))
                     }
-                }
+                },
+                enabled = !rfl.fontFace.useBookValue
             )
         }
     }
@@ -344,28 +375,36 @@ private fun RflSettingsFragment(
         unit = "em",
         setting = rfl.fontSizeEm,
         range = 0.7f..2.2f,
-        onValueChange = { v -> onUpdate { it.copy(fontSizeEm = it.fontSizeEm.copy(useBookValue = false, userValue = v)) } }
+        onValueChange = { v -> onUpdate { it.copy(fontSizeEm = it.fontSizeEm.copy(useBookValue = false, userValue = v)) } },
+        useBookValue = rfl.fontSizeEm.useBookValue,
+        onUseBookValueChange = { b -> onUpdate { it.copy(fontSizeEm = it.fontSizeEm.copy(useBookValue = b)) } }
     )
     RflSliderRow(
         label = "Line Height",
         unit = "em",
         setting = rfl.lineHeightEm,
         range = 1.1f..2.4f,
-        onValueChange = { v -> onUpdate { it.copy(lineHeightEm = it.lineHeightEm.copy(useBookValue = false, userValue = v)) } }
+        onValueChange = { v -> onUpdate { it.copy(lineHeightEm = it.lineHeightEm.copy(useBookValue = false, userValue = v)) } },
+        useBookValue = rfl.lineHeightEm.useBookValue,
+        onUseBookValueChange = { b -> onUpdate { it.copy(lineHeightEm = it.lineHeightEm.copy(useBookValue = b)) } }
     )
     RflSliderRow(
         label = "Paragraph Spacing",
         unit = "em",
         setting = rfl.paragraphSpacingEm,
         range = 0.0f..2.0f,
-        onValueChange = { v -> onUpdate { it.copy(paragraphSpacingEm = it.paragraphSpacingEm.copy(useBookValue = false, userValue = v)) } }
+        onValueChange = { v -> onUpdate { it.copy(paragraphSpacingEm = it.paragraphSpacingEm.copy(useBookValue = false, userValue = v)) } },
+        useBookValue = rfl.paragraphSpacingEm.useBookValue,
+        onUseBookValueChange = { b -> onUpdate { it.copy(paragraphSpacingEm = it.paragraphSpacingEm.copy(useBookValue = b)) } }
     )
     RflSliderRow(
         label = "Paragraph Indent",
         unit = "em",
         setting = rfl.paragraphIndentEm,
         range = 0.0f..3.0f,
-        onValueChange = { v -> onUpdate { it.copy(paragraphIndentEm = it.paragraphIndentEm.copy(useBookValue = false, userValue = v)) } }
+        onValueChange = { v -> onUpdate { it.copy(paragraphIndentEm = it.paragraphIndentEm.copy(useBookValue = false, userValue = v)) } },
+        useBookValue = rfl.paragraphIndentEm.useBookValue,
+        onUseBookValueChange = { b -> onUpdate { it.copy(paragraphIndentEm = it.paragraphIndentEm.copy(useBookValue = b)) } }
     )
 
     Text("Hyphenation", style = MaterialTheme.typography.titleSmall)
@@ -421,6 +460,15 @@ private fun RflSettingsFragment(
                         marginBottomRem = it.marginBottomRem.copy(useBookValue = false, userValue = v)
                     )
                 }
+            },
+            useBookValue = rfl.marginTopRem.useBookValue,
+            onUseBookValueChange = { b ->
+                onUpdate {
+                    it.copy(
+                        marginTopRem = it.marginTopRem.copy(useBookValue = b),
+                        marginBottomRem = it.marginBottomRem.copy(useBookValue = b)
+                    )
+                }
             }
         )
         RflSliderRow(
@@ -435,21 +483,54 @@ private fun RflSettingsFragment(
                         marginRightRem = it.marginRightRem.copy(useBookValue = false, userValue = v)
                     )
                 }
+            },
+            useBookValue = rfl.marginLeftRem.useBookValue,
+            onUseBookValueChange = { b ->
+                onUpdate {
+                    it.copy(
+                        marginLeftRem = it.marginLeftRem.copy(useBookValue = b),
+                        marginRightRem = it.marginRightRem.copy(useBookValue = b)
+                    )
+                }
             }
         )
     } else {
-        RflSliderRow("Top Margin", "rem", rfl.marginTopRem, 0.25f..4.0f) { v ->
-            onUpdate { it.copy(marginTopRem = it.marginTopRem.copy(useBookValue = false, userValue = v)) }
-        }
-        RflSliderRow("Bottom Margin", "rem", rfl.marginBottomRem, 0.25f..4.0f) { v ->
-            onUpdate { it.copy(marginBottomRem = it.marginBottomRem.copy(useBookValue = false, userValue = v)) }
-        }
-        RflSliderRow("Left Margin", "rem", rfl.marginLeftRem, 0.25f..4.0f) { v ->
-            onUpdate { it.copy(marginLeftRem = it.marginLeftRem.copy(useBookValue = false, userValue = v)) }
-        }
-        RflSliderRow("Right Margin", "rem", rfl.marginRightRem, 0.25f..4.0f) { v ->
-            onUpdate { it.copy(marginRightRem = it.marginRightRem.copy(useBookValue = false, userValue = v)) }
-        }
+        RflSliderRow(
+            label = "Top Margin",
+            unit = "rem",
+            setting = rfl.marginTopRem,
+            range = 0.25f..4.0f,
+            onValueChange = { v -> onUpdate { it.copy(marginTopRem = it.marginTopRem.copy(useBookValue = false, userValue = v)) } },
+            useBookValue = rfl.marginTopRem.useBookValue,
+            onUseBookValueChange = { b -> onUpdate { it.copy(marginTopRem = it.marginTopRem.copy(useBookValue = b)) } }
+        )
+        RflSliderRow(
+            label = "Bottom Margin",
+            unit = "rem",
+            setting = rfl.marginBottomRem,
+            range = 0.25f..4.0f,
+            onValueChange = { v -> onUpdate { it.copy(marginBottomRem = it.marginBottomRem.copy(useBookValue = false, userValue = v)) } },
+            useBookValue = rfl.marginBottomRem.useBookValue,
+            onUseBookValueChange = { b -> onUpdate { it.copy(marginBottomRem = it.marginBottomRem.copy(useBookValue = b)) } }
+        )
+        RflSliderRow(
+            label = "Left Margin",
+            unit = "rem",
+            setting = rfl.marginLeftRem,
+            range = 0.25f..4.0f,
+            onValueChange = { v -> onUpdate { it.copy(marginLeftRem = it.marginLeftRem.copy(useBookValue = false, userValue = v)) } },
+            useBookValue = rfl.marginLeftRem.useBookValue,
+            onUseBookValueChange = { b -> onUpdate { it.copy(marginLeftRem = it.marginLeftRem.copy(useBookValue = b)) } }
+        )
+        RflSliderRow(
+            label = "Right Margin",
+            unit = "rem",
+            setting = rfl.marginRightRem,
+            range = 0.25f..4.0f,
+            onValueChange = { v -> onUpdate { it.copy(marginRightRem = it.marginRightRem.copy(useBookValue = false, userValue = v)) } },
+            useBookValue = rfl.marginRightRem.useBookValue,
+            onUseBookValueChange = { b -> onUpdate { it.copy(marginRightRem = it.marginRightRem.copy(useBookValue = b)) } }
+        )
     }
 
     HorizontalDivider()
@@ -492,17 +573,36 @@ private fun RflSliderRow(
     unit: String,
     setting: SettingValue<Float>,
     range: ClosedFloatingPointRange<Float>,
-    onValueChange: (Float) -> Unit
+    onValueChange: (Float) -> Unit,
+    useBookValue: Boolean,
+    onUseBookValueChange: (Boolean) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            "$label: ${String.format(Locale.US, "%.2f", setting.effective())} $unit",
-            style = MaterialTheme.typography.bodyMedium
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "$label: ${String.format(Locale.US, "%.2f", setting.effective())} $unit",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                if (useBookValue) "Book" else "User",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Switch(
+                checked = useBookValue,
+                onCheckedChange = onUseBookValueChange,
+                modifier = Modifier.testTag("rfl_usebook_${label.lowercase().replace(' ', '_')}")
+            )
+        }
         Slider(
             value = setting.effective().coerceIn(range.start, range.endInclusive),
             onValueChange = onValueChange,
-            valueRange = range
+            valueRange = range,
+            enabled = !useBookValue
         )
     }
 }
@@ -515,6 +615,7 @@ private fun RflSliderRow(
 private fun PageAppearanceAndAnimationFragment(
     animation: AnimationSettings,
     toolbar: ToolbarSettings,
+    rfl: RflSettings,
     librarySettings: LibrarySettings,
     onUpdateAnimation: ((AnimationSettings) -> AnimationSettings) -> Unit,
     onUpdateToolbar: ((ToolbarSettings) -> ToolbarSettings) -> Unit,
@@ -524,8 +625,8 @@ private fun PageAppearanceAndAnimationFragment(
 ) {
     Text("Wallpapers & Surface", style = MaterialTheme.typography.titleMedium)
     WallpaperTileGridPicker(
-        selectedPresetId = librarySettings.selectedWallpaperPreset,
-        activeCustomUri = librarySettings.bgImageUri,
+        selectedPresetId = rfl.wallpaperPresetId.ifBlank { "dusk" },
+        activeCustomUri = rfl.wallpaperCustomUri,
         customWallpaperUris = librarySettings.customWallpaperUris,
         menuOnLeft = toolbar.wallpaperMenuOnLeft,
         onApplyPreset = onApplyWallpaperPreset,
@@ -967,6 +1068,10 @@ private fun SecuritySettingsFragment(
     var newPin by remember { mutableStateOf("") }
     var genLength by remember { mutableIntStateOf(24) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
+    var isBusy by remember { mutableStateOf(false) }
+    var passwordActive by remember(security.passwordEnabled) {
+        mutableStateOf(security.passwordEnabled)
+    }
     val scope = rememberCoroutineScope()
 
     ToggleRow("Allow Book JavaScript", security.allowBookJs) { v ->
@@ -979,7 +1084,7 @@ private fun SecuritySettingsFragment(
     HorizontalDivider()
     Text("Startup Password (Argon2id)", style = MaterialTheme.typography.titleSmall)
 
-    if (security.passwordEnabled) {
+    if (passwordActive) {
         Surface(
             shape = RoundedCornerShape(8.dp),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
@@ -1002,8 +1107,9 @@ private fun SecuritySettingsFragment(
         OutlinedTextField(
             value = newPin,
             onValueChange = { newPin = it },
-            label = { Text(if (security.passwordEnabled) "New Password" else "Password") },
+            label = { Text(if (passwordActive) "New Password" else "Password") },
             singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier
                 .weight(1f)
                 .testTag("security_password_input")
@@ -1032,37 +1138,76 @@ private fun SecuritySettingsFragment(
 
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Button(
-            enabled = newPin.length >= 4,
+            enabled = newPin.length >= 4 && !isBusy,
             onClick = {
-                val chars = newPin.toCharArray()
+                val candidate = newPin
+                isBusy = true
+                statusMsg = "Hashing password…"
                 scope.launch {
-                    val res = withContext(Dispatchers.Default) { SecurityManager.hashPasswordArgon2id(chars) }
-                    chars.fill('\u0000')
-                    onUpdate {
-                        it.copy(
-                            passwordEnabled = true,
-                            passwordHashBase64 = res.hashBase64,
-                            saltBase64 = res.saltBase64,
-                            argon2MemoryKiB = res.memoryKiB
-                        )
+                    val res = runCatching {
+                        withContext(Dispatchers.Default) {
+                            val chars = candidate.toCharArray()
+                            try {
+                                SecurityManager.hashPasswordArgon2id(chars)
+                            } finally {
+                                chars.fill('\u0000')
+                            }
+                        }
                     }
-                    newPin = ""
-                    statusMsg = "Password hash saved & active (Argon2id)"
+                    res.onSuccess { hash ->
+                        onUpdate {
+                            it.copy(
+                                passwordEnabled = true,
+                                passwordHashBase64 = hash.hashBase64,
+                                saltBase64 = hash.saltBase64,
+                                argon2MemoryKiB = hash.memoryKiB
+                            )
+                        }
+                        passwordActive = true
+                        newPin = ""
+                        statusMsg = "Password hash saved & active (Argon2id)"
+                    }.onFailure { err ->
+                        statusMsg = "Could not set password: ${err.message ?: "unknown error"}"
+                    }
+                    isBusy = false
                 }
             }
         ) {
-            Text(if (security.passwordEnabled) "Update Password" else "Enable Lock")
+            Text(
+                when {
+                    isBusy -> "Saving…"
+                    passwordActive -> "Update Password"
+                    else -> "Enable Lock"
+                }
+            )
         }
-        if (security.passwordEnabled) {
-            OutlinedButton(onClick = {
-                onUpdate { it.copy(passwordEnabled = false, passwordHashBase64 = "", saltBase64 = "") }
-                statusMsg = "Startup password disabled"
-            }) {
+        if (passwordActive) {
+            OutlinedButton(
+                enabled = !isBusy,
+                onClick = {
+                    passwordActive = false
+                    onUpdate {
+                        it.copy(
+                            passwordEnabled = false,
+                            passwordHashBase64 = "",
+                            saltBase64 = ""
+                        )
+                    }
+                    statusMsg = "Startup password disabled"
+                }
+            ) {
                 Text("Disable")
             }
         }
     }
-    statusMsg?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+    statusMsg?.let {
+        Text(
+            it,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (it.startsWith("Could not")) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.primary
+        )
+    }
 }
 
 @Composable

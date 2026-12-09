@@ -485,11 +485,23 @@ object ContrastAndTexture {
         if (librarySettings.bgMode != LibraryBgMode.IMAGE_ADAPTIVE &&
             librarySettings.bgMode != LibraryBgMode.IMAGE_DIRECT
         ) return null
+        return resolveWallpaperBitmap(
+            context = context,
+            presetId = librarySettings.selectedWallpaperPreset,
+            customUri = librarySettings.bgImageUri,
+            maxDimension = maxDimension
+        )
+    }
 
-        val uriStr = librarySettings.bgImageUri
-        if (uriStr.isNotBlank()) {
+    fun resolveWallpaperBitmap(
+        context: Context,
+        presetId: String,
+        customUri: String,
+        maxDimension: Int = 720
+    ): Bitmap? {
+        if (customUri.isNotBlank()) {
             val loaded = runCatching {
-                val uri = Uri.parse(uriStr)
+                val uri = Uri.parse(customUri)
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, opts)
@@ -503,7 +515,7 @@ object ContrastAndTexture {
             if (loaded != null) return loaded
         }
 
-        val preset = WallpaperPreset.fromId(librarySettings.selectedWallpaperPreset)
+        val preset = WallpaperPreset.fromId(presetId)
         val cachedFile = ensurePresetWallpapers(context)[preset]
         if (cachedFile != null && cachedFile.exists()) {
             val decoded = BitmapFactory.decodeFile(cachedFile.absolutePath)

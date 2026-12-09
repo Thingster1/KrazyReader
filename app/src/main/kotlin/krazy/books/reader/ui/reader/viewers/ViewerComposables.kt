@@ -15,6 +15,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -36,6 +38,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BookmarkAdd
@@ -91,7 +94,6 @@ import krazy.books.reader.model.ComicColorMode
 import krazy.books.reader.model.ComicLayoutMode
 import krazy.books.reader.model.ComicSettings
 import krazy.books.reader.model.DjvuSettings
-import krazy.books.reader.model.LibraryBgMode
 import krazy.books.reader.model.LibrarySettings
 import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.PageTurnAnimation
@@ -99,6 +101,7 @@ import krazy.books.reader.model.PdfSettings
 import krazy.books.reader.model.RflBackgroundType
 import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.RflSettings
+import krazy.books.reader.model.RflWallpaperMode
 import krazy.books.reader.model.SecuritySettings
 import krazy.books.reader.model.SvgSettings
 import krazy.books.reader.model.ToolbarSettings
@@ -120,7 +123,7 @@ fun CustomSelectionMenuBar(
     selectedText: String,
     hasEditableInputFocus: Boolean = false,
     onCopy: (String) -> Unit,
-    onHighlight: (String) -> Unit,
+    onHighlight: (String, Long) -> Unit,
     onDictionaryLookup: (String) -> Unit,
     onCut: () -> Unit = {},
     onPaste: () -> Unit = {},
@@ -134,34 +137,67 @@ fun CustomSelectionMenuBar(
         shadowElevation = 8.dp,
         color = MaterialTheme.colorScheme.surface
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            IconButton(onClick = { onCopy(selectedText); onDismiss() }) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
-            }
-            IconButton(onClick = { onHighlight(selectedText); onDismiss() }) {
-                Icon(Icons.Default.BookmarkAdd, contentDescription = "Highlight & Note")
-            }
-            IconButton(
-                onClick = { onDictionaryLookup(selectedText); onDismiss() },
-                modifier = Modifier.testTag("selection_dict_button")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Icon(Icons.Default.Translate, contentDescription = "Dictionary")
-            }
-            if (ConditionalCutPaste.shouldShowCutPaste(hasEditableInputFocus)) {
-                IconButton(onClick = { onCut(); onDismiss() }) {
-                    Icon(Icons.Default.ContentCut, contentDescription = "Cut")
+                IconButton(onClick = { onCopy(selectedText); onDismiss() }) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
                 }
-                IconButton(onClick = { onPaste(); onDismiss() }) {
-                    Icon(Icons.Default.ContentPaste, contentDescription = "Paste")
+                IconButton(onClick = { onHighlight(selectedText, DEFAULT_HIGHLIGHT_COLOR); onDismiss() }) {
+                    Icon(Icons.Default.BookmarkAdd, contentDescription = "Highlight & Note")
+                }
+                IconButton(
+                    onClick = { onDictionaryLookup(selectedText); onDismiss() },
+                    modifier = Modifier.testTag("selection_dict_button")
+                ) {
+                    Icon(Icons.Default.Translate, contentDescription = "Dictionary")
+                }
+                if (ConditionalCutPaste.shouldShowCutPaste(hasEditableInputFocus)) {
+                    IconButton(onClick = { onCut(); onDismiss() }) {
+                        Icon(Icons.Default.ContentCut, contentDescription = "Cut")
+                    }
+                    IconButton(onClick = { onPaste(); onDismiss() }) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = "Paste")
+                    }
+                }
+            }
+            if (!hasEditableInputFocus) {
+                Row(
+                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HIGHLIGHT_PALETTE.forEach { (tag, color) ->
+                        val swatch = Color(color)
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .background(swatch, CircleShape)
+                                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f), CircleShape)
+                                .clickable { onHighlight(selectedText, color); onDismiss() }
+                                .testTag("selection_highlight_$tag")
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+private const val DEFAULT_HIGHLIGHT_COLOR: Long = 0xFFFFF59D
+
+private val HIGHLIGHT_PALETTE = listOf(
+    "yellow" to 0xFFFFF59D,
+    "green" to 0xFFA5D6A7,
+    "blue" to 0xFF90CAF9,
+    "pink" to 0xFFF48FB1,
+    "dim" to 0xFFBDBDBD
+)
 
 @Composable
 fun ComicViewerSurface(
@@ -416,6 +452,7 @@ fun ReflowableViewerSurface(
     onTapCenter: () -> Unit,
     onTapRight: () -> Unit,
     onSelectionChanged: (String) -> Unit,
+    onSelectionRectChanged: (android.graphics.RectF?) -> Unit = {},
     onExternalLink: (String) -> Unit
 ) {
     val html by host.currentHtml.collectAsState()
@@ -434,15 +471,19 @@ fun ReflowableViewerSurface(
     LaunchedEffect(
         rflSettings.backgroundType,
         primaryBg,
-        librarySettings.bgMode,
-        librarySettings.selectedWallpaperPreset,
-        librarySettings.bgImageUri
+        rflSettings.wallpaperMode,
+        rflSettings.wallpaperPresetId,
+        rflSettings.wallpaperCustomUri
     ) {
         wallpaperBmp = withContext(Dispatchers.IO) {
             when {
-                librarySettings.bgMode == LibraryBgMode.IMAGE_ADAPTIVE ||
-                    librarySettings.bgMode == LibraryBgMode.IMAGE_DIRECT -> {
-                    ContrastAndTexture.resolveWallpaperBitmap(context, librarySettings, maxDimension = 720)
+                rflSettings.wallpaperMode != RflWallpaperMode.NONE -> {
+                    ContrastAndTexture.resolveWallpaperBitmap(
+                        context = context,
+                        presetId = rflSettings.wallpaperPresetId,
+                        customUri = rflSettings.wallpaperCustomUri,
+                        maxDimension = 720
+                    )
                 }
                 rflSettings.backgroundType != RflBackgroundType.SOLID &&
                     rflSettings.backgroundType != RflBackgroundType.IMAGE -> {
@@ -465,7 +506,18 @@ fun ReflowableViewerSurface(
     }
 
     val locator by host.locatorFlow.collectAsState()
-    LaunchedEffect(settingsTick, securitySettings.allowBookJs, toolbarSettings.contrastRatio, toolbarSettings.eyeComfortMode) {
+    // Rebuild the chapter whenever the *effective* preferences change, not only
+    // when a settings sheet bumps settingsTick. On first open the settings
+    // DataStore can emit after the host has already rendered its initial
+    // chapter, which used to leave the book styled with stale defaults until a
+    // chapter change forced a reload.
+    LaunchedEffect(
+        rflSettings,
+        settingsTick,
+        securitySettings.allowBookJs,
+        toolbarSettings.contrastRatio,
+        toolbarSettings.eyeComfortMode
+    ) {
         host.loadChapter(locator.chapterIndex, locator.scrollOffsetRatio)
     }
 
@@ -523,7 +575,7 @@ fun ReflowableViewerSurface(
                 bitmap = bgBmp.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.FillBounds,
-                alpha = if (librarySettings.bgMode == LibraryBgMode.IMAGE_ADAPTIVE) 0.22f else 1f,
+                alpha = if (rflSettings.wallpaperMode == RflWallpaperMode.ADAPTIVE) 0.22f else 1f,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -571,6 +623,7 @@ fun ReflowableViewerSurface(
                             onSelection = { txt ->
                                 host.lastSelectedText = txt
                                 onSelectionChanged(txt)
+                                if (txt.isBlank()) onSelectionRectChanged(null)
                             },
                             onLink = { href ->
                                 if (href.startsWith("http://") || href.startsWith("https://")) {
@@ -584,6 +637,9 @@ fun ReflowableViewerSurface(
                             },
                             onSubPageChangedCallback = { pIdx, pTot ->
                                 host.updateSubPageState(pIdx, pTot)
+                            },
+                            onSelectionBounds = { rect ->
+                                onSelectionRectChanged(rect)
                             }
                         )
                         addJavascriptInterface(jsBridge, WebViewJsInterface.BRIDGE_NAME)
@@ -593,6 +649,7 @@ fun ReflowableViewerSurface(
                             if (!active) {
                                 host.lastSelectedText = ""
                                 onSelectionChanged("")
+                                onSelectionRectChanged(null)
                             }
                         }
                         onPollSelectionText = {
@@ -685,16 +742,21 @@ fun ReflowableViewerSurface(
                             }
                         }
 
-                        host.webViewRef = this
+                        host.attachWebView(this)
                     }
                 },
+                onRelease = { wv -> host.detachWebView(wv) },
                 update = { wv ->
                     wv.settings.javaScriptEnabled = true
                     val tagKey = "${locator.chapterIndex}:${html.hashCode()}:${html.length}"
                     if (html.isNotBlank() && wv.tag != tagKey) {
                         wv.tag = tagKey
+                        // Resolve against the chapter's own folder so any relative
+                        // reference we did not rewrite still lands in the right place.
+                        val baseUrl = host.engine?.assetBaseForChapter(locator.chapterIndex)
+                            ?: "https://appassets.androidplatform.net/book/"
                         wv.loadDataWithBaseURL(
-                            "https://appassets.androidplatform.net/book/",
+                            baseUrl,
                             html,
                             "text/html",
                             "UTF-8",
@@ -713,7 +775,7 @@ fun ReflowableViewerSurface(
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,
                 durationMs = animationSettings.durationMs,
-                tintColor = if (librarySettings.bgMode == LibraryBgMode.IMAGE_ADAPTIVE) surfaceColor else Color.White,
+                tintColor = if (rflSettings.wallpaperMode == RflWallpaperMode.ADAPTIVE) surfaceColor else Color.White,
                 onAnimationFinished = { host.clearCurlSnapshot() },
                 modifier = Modifier.fillMaxSize()
             )

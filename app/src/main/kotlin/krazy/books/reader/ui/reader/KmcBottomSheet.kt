@@ -67,6 +67,7 @@ import krazy.books.reader.model.AudioSettings
 import krazy.books.reader.services.audio.AudioPlayerController
 import krazy.books.reader.services.audio.KmcMediaItem
 import krazy.books.reader.services.audio.M3uParser
+import krazy.books.reader.services.audio.M3uTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -534,12 +535,27 @@ fun KmcBottomSheet(
                                                     }
                                                 }
                                             } else {
-                                                AudioPlayerController.playUri(
-                                                    context = context,
-                                                    uri = parsedUri,
-                                                    title = media.title,
-                                                    author = File(media.folderPath.removePrefix("file://")).name
-                                                )
+                                                val audioItems = scannedItems.filter { !it.isPlaylist }
+                                                val startIdx = audioItems.indexOfFirst {
+                                                    it.uriString == media.uriString
+                                                }.coerceAtLeast(0)
+                                                val tracks = audioItems.map { item ->
+                                                    M3uTrack(
+                                                        title = item.title,
+                                                        uriString = item.uriString
+                                                    )
+                                                }
+                                                if (tracks.isNotEmpty()) {
+                                                    AudioPlayerController.queueM3uPlaylist(
+                                                        context = context,
+                                                        tracks = tracks,
+                                                        playlistName = File(
+                                                            media.folderPath.removePrefix("file://")
+                                                        ).name.ifBlank { "Mounted Folder" },
+                                                        startIndex = startIdx
+                                                    )
+                                                    selectedSection = 0
+                                                }
                                             }
                                         }
                                         .testTag("kmc_media_item_$idx")

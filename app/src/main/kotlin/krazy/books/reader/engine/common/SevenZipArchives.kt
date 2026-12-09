@@ -51,6 +51,10 @@ class SevenZipArchive internal constructor(
 
     fun findAny(predicate: (SevenZipEntry) -> Boolean): SevenZipEntry? = entries.firstOrNull(predicate)
 
+    // 7-Zip's native archive handle is not thread-safe. WebView fires many
+    // shouldInterceptRequest calls concurrently (one per image/font), so every
+    // extraction has to be serialized or entries intermittently fail to load.
+    @Synchronized
     fun read(entry: SevenZipEntry, maxBytes: Int = BoundedStreams.DEFAULT_MAX_ENTRY_BYTES): ByteArray {
         if (entry.isDirectory) throw ReaderException.CorruptArchive("Cannot read directory entry: ${entry.path}")
         val sink = CollectingOutStream(maxBytes)
@@ -77,13 +81,14 @@ class SevenZipArchive internal constructor(
 
     private class CollectingOutStream(private val maxBytes: Int) : ISequentialOutStream {
         private val buffer = ByteArrayOutputStream()
+        private val unlimited = maxBytes <= 0 || maxBytes == Int.MAX_VALUE
         var overflow: Boolean = false
             private set
 
         @Synchronized
         override fun write(data: ByteArray): Int {
             if (overflow) return data.size
-            if (buffer.size() + data.size > maxBytes) {
+            if (!unlimited && buffer.size().toLong() + data.size > maxBytes.toLong()) {
                 overflow = true
                 buffer.reset()
                 return data.size

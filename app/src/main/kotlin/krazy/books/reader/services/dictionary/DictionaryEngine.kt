@@ -21,14 +21,16 @@ data class DictionaryDefinition(
     val headword: String,
     val definition: String,
     val sourceName: String,
-    val format: DictionaryFormat
+    val format: DictionaryFormat,
+    val sourceId: String = ""
 )
 
 data class LoadedDictionaryInfo(
     val id: String,
     val name: String,
     val format: DictionaryFormat,
-    val entryCount: Int
+    val entryCount: Int,
+    val enabled: Boolean = true
 )
 
 class DictionaryEngine(private val context: Context) {
@@ -45,15 +47,107 @@ class DictionaryEngine(private val context: Context) {
         val q = rawQuery.trim().lowercase(Locale.ROOT)
             .trim('.', ',', ';', ':', '!', '?', '"', '\'', '(', ')')
         if (q.isBlank()) return@withContext emptyList()
+        val order = _loadedDictionaries.value
+            .withIndex()
+            .associate { (idx, info) -> info.name to idx }
+        val enabledNames = _loadedDictionaries.value
+            .filter { it.enabled }
+            .map { it.name }
+            .toSet()
+
+        fun rank(def: DictionaryDefinition): Int =
+            if (def.sourceName in enabledNames) order[def.sourceName] ?: Int.MAX_VALUE
+            else Int.MAX_VALUE
+
         val exact = entries[q].orEmpty()
+            .filter { it.sourceName in enabledNames }
+            .sortedBy(::rank)
         if (exact.isNotEmpty()) return@withContext exact
 
         val stemmed = q.removeSuffix("s").removeSuffix("ed").removeSuffix("ing")
         entries.entries
             .filter { it.key == stemmed || it.key.startsWith(q) }
             .flatMap { it.value }
+            .filter { it.sourceName in enabledNames }
+            .sortedBy(::rank)
             .take(8)
     }
+
+    fun setEnabled(id: String, enabled: Boolean) {
+        _loadedDictionaries.value = _loadedDictionaries.value.map {
+            if (it.id == id) it.copy(enabled = enabled) else it
+        }
+    }
+
+    fun moveDictionary(id: String, delta: Int) {
+        val list = _loadedDictionaries.value.toMutableList()
+        val idx = list.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val target = (idx + delta).coerceIn(0, list.lastIndex)
+        if (target == idx) return
+        val item = list.removeAt(idx)
+        list.add(target, item)
+        _loadedDictionaries.value = list
+    }
+
+    fun removeDictionary(id: String) {
+        val info = _loadedDictionaries.value.firstOrNull { it.id == id } ?: return
+        val it = entries.values.iterator()
+        while (it.hasNext()) {
+            val defs = it.next()
+            defs.removeAll { def -> def.sourceName == info.name }
+            if (defs.isEmpty()) it.remove()
+        }
+        _loadedDictionaries.value = _loadedDictionaries.value.filterNot { it.id == id }
+    }
+
+    suspend fun importDictionaryUris(items: List<Pair<Uri, String>>): List<Result<LoadedDictionaryInfo>> =
+        withContext(Dispatchers.IO) {
+            val dictDir = File(context.filesDir, "dictionaries").apply { mkdirs() }
+            val copied = mutableListOf<String>()
+            for ((uri, name) in items) {
+                runCatching {
+                    val safeName = name.substringAfterLast('/').substringAfterLast('\\')
+                    val bytes = context.contentResolver.openInputStream(uri)?.use {
+                        BoundedStreams.readBoundedBytes(it, 64 * 1024 * 1024)
+                    } ?: error("Cannot open dictionary file")
+                    File(dictDir, safeName).writeBytes(bytes)
+                    copied.add(safeName)
+                }
+            }
+            val starDictBases = copied
+                .filter { it.lowercase(Locale.ROOT).endsWith(".ifo") }
+                .map { it.substringBeforeLast('.') }
+                .distinct()
+            val handled = mutableSetOf<String>()
+            val results = mutableListOf<Result<LoadedDictionaryInfo>>()
+            for (base in starDictBases) {
+                results.add(runCatching { parseStarDict("$base.ifo", ByteArray(0), dictDir) })
+                handled.add(base)
+            }
+            for (name in copied) {
+                val lower = name.lowercase(Locale.ROOT)
+                val base = name.substringBeforeLast('.')
+                if (lower.endsWith(".ifo") || lower.endsWith(".idx") ||
+                    lower.endsWith(".dict") || lower.endsWith(".dz")
+                ) {
+                    if (base in handled) continue
+                }
+                results.add(
+                    runCatching {
+                        val bytes = File(dictDir, name).readBytes()
+                        when {
+                            lower.endsWith(".slob") -> parseSlob(name, bytes)
+                            lower.endsWith(".mdx") -> parseMdict(name, bytes)
+                            lower.endsWith(".bgl") -> parseBabylonBgl(name, bytes)
+                            lower.endsWith(".ifo") -> parseStarDict(name, bytes, dictDir)
+                            else -> error("Unsupported dictionary extension: $name")
+                        }
+                    }
+                )
+            }
+            results
+        }
 
     suspend fun importDictionaryUri(uri: Uri, displayName: String): Result<LoadedDictionaryInfo> =
         withContext(Dispatchers.IO) {
