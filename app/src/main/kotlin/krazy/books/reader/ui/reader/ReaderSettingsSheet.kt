@@ -452,7 +452,7 @@ private fun RflSettingsFragment(
             label = "Top / Bottom Margin",
             unit = "rem",
             setting = rfl.marginTopRem,
-            range = 0.25f..4.0f,
+            range = 0.0f..6.0f,
             onValueChange = { v ->
                 onUpdate {
                     it.copy(
@@ -475,7 +475,7 @@ private fun RflSettingsFragment(
             label = "Left / Right Margin",
             unit = "rem",
             setting = rfl.marginLeftRem,
-            range = 0.25f..4.0f,
+            range = 0.0f..6.0f,
             onValueChange = { v ->
                 onUpdate {
                     it.copy(
@@ -499,7 +499,7 @@ private fun RflSettingsFragment(
             label = "Top Margin",
             unit = "rem",
             setting = rfl.marginTopRem,
-            range = 0.25f..4.0f,
+            range = 0.0f..6.0f,
             onValueChange = { v -> onUpdate { it.copy(marginTopRem = it.marginTopRem.copy(useBookValue = false, userValue = v)) } },
             useBookValue = rfl.marginTopRem.useBookValue,
             onUseBookValueChange = { b -> onUpdate { it.copy(marginTopRem = it.marginTopRem.copy(useBookValue = b)) } }
@@ -508,7 +508,7 @@ private fun RflSettingsFragment(
             label = "Bottom Margin",
             unit = "rem",
             setting = rfl.marginBottomRem,
-            range = 0.25f..4.0f,
+            range = 0.0f..6.0f,
             onValueChange = { v -> onUpdate { it.copy(marginBottomRem = it.marginBottomRem.copy(useBookValue = false, userValue = v)) } },
             useBookValue = rfl.marginBottomRem.useBookValue,
             onUseBookValueChange = { b -> onUpdate { it.copy(marginBottomRem = it.marginBottomRem.copy(useBookValue = b)) } }
@@ -517,7 +517,7 @@ private fun RflSettingsFragment(
             label = "Left Margin",
             unit = "rem",
             setting = rfl.marginLeftRem,
-            range = 0.25f..4.0f,
+            range = 0.0f..6.0f,
             onValueChange = { v -> onUpdate { it.copy(marginLeftRem = it.marginLeftRem.copy(useBookValue = false, userValue = v)) } },
             useBookValue = rfl.marginLeftRem.useBookValue,
             onUseBookValueChange = { b -> onUpdate { it.copy(marginLeftRem = it.marginLeftRem.copy(useBookValue = b)) } }
@@ -526,7 +526,7 @@ private fun RflSettingsFragment(
             label = "Right Margin",
             unit = "rem",
             setting = rfl.marginRightRem,
-            range = 0.25f..4.0f,
+            range = 0.0f..6.0f,
             onValueChange = { v -> onUpdate { it.copy(marginRightRem = it.marginRightRem.copy(useBookValue = false, userValue = v)) } },
             useBookValue = rfl.marginRightRem.useBookValue,
             onUseBookValueChange = { b -> onUpdate { it.copy(marginRightRem = it.marginRightRem.copy(useBookValue = b)) } }

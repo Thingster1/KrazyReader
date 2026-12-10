@@ -39,6 +39,7 @@ import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class SpineChapter(
     val index: Int,
@@ -59,8 +60,8 @@ data class CustomFontEntry(
  * - Lazy streaming EPUB spine via 7-Zip-JBinding (no chapter size limit, no byte splitting)
  * - MOBI, CHM, FB2, DOCX, HTML, MHTML, XHTML, RTF, MD, CSV, ODT, FODT
  * - Fonts Folder discovery & direct disk / DocumentFile serving (TTF/OTF/TTC/OTC/WOFF/WOFF2/EOT)
- * - CSS multi-column horizontal pagination (#kb-clip / #kb-flow) with explicit px layout (paginator-inline geometry),
- *   retry on zero-size, and scrolled fallback if columns never form
+ * - CSS multi-column horizontal pagination on <body> (shared rem/em typography with scroll mode's #kb-flow)
+ *   with explicit px viewport/column geometry, retry on zero-size, and scrolled fallback if columns never form
  * - PAGE display mode is always horizontal pagination; the book's forced page/column breaks are neutralised
  * - Configurable CSS hyphenation, anchor/progress seeking, and document.fonts recalculation
  */
@@ -77,6 +78,8 @@ class ReflowableBookEngine(
 
     private var epubArchive: SevenZipArchive? = null
     private var opfBaseDir: String = ""
+    @Volatile
+    private var resolvedCoverPath: String? = null
 
     private val resourceMap = ConcurrentHashMap<String, ByteArray>()
     private val mobiResourceFiles = ConcurrentHashMap<String, File>()
@@ -136,6 +139,7 @@ class ReflowableBookEngine(
         private val srcsetTags = setOf("img", "source")
 
         private val fontExtensions = setOf("ttf", "otf", "ttc", "woff", "woff2", "eot", "otc")
+        private val imageExtensions = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "avif", "apng")
 
         private fun formatCssForExtension(ext: String): String = when (ext.lowercase(Locale.ROOT)) {
             "ttf" -> "truetype"
@@ -224,6 +228,7 @@ class ReflowableBookEngine(
         // No chapter size limit: converters receive "unlimited" so nothing is split by bytes.
         val noLimit = Int.MAX_VALUE
         val fallbackName = (uri.lastPathSegment ?: "Book").substringBeforeLast('.')
+        resolvedCoverPath = null
 
         when (format) {
             BookFormat.EPUB -> openEpubStreaming(fallbackName)
@@ -297,10 +302,30 @@ class ReflowableBookEngine(
 
         val mobiImages = mobiResourceFiles.keys.filter { name ->
             val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "svg")
+            ext in imageExtensions
         }
         extractedImages = (resourceMap.keys + mobiImages + epubImageEntries()).distinct()
         metadata to tocEntries
+    }
+
+    suspend fun readCoverBytes(): ByteArray? = ioMutex.withLock {
+        resolvedCoverPath?.let { coverPath ->
+            epubArchive?.let { zf ->
+                readZipEntry(zf, coverPath)?.let { return@withLock it }
+            }
+            cachedAsset(coverPath)?.let { return@withLock it }
+            resourceMap[coverPath]?.let { return@withLock it }
+            resourceMap[coverPath.substringAfterLast('/')]?.let { return@withLock it }
+            mobiResourceFiles[coverPath]?.takeIf { it.isFile }?.let { return@withLock it.readBytes() }
+        }
+        extractedImages.firstOrNull { path ->
+            path.substringAfterLast('/').lowercase(Locale.ROOT).contains("cover")
+        }?.let { candidate ->
+            epubArchive?.let { zf -> readZipEntry(zf, candidate)?.let { return@withLock it } }
+            resourceMap[candidate]?.let { return@withLock it }
+            mobiResourceFiles[candidate]?.takeIf { it.isFile }?.let { return@withLock it.readBytes() }
+        }
+        null
     }
 
     private fun openEpubStreaming(fallbackName: String) {
@@ -316,6 +341,8 @@ class ReflowableBookEngine(
             ?: throw ReaderException.CorruptArchive("EPUB OPF not found: $opfPath")
 
         val parsed = parseOpf(opfBytes, fallbackName)
+        resolvedCoverPath = parsed.coverHref?.let(::resolveOpfPath)
+
         val spineChapters = mutableListOf<SpineChapter>()
         val builtToc = mutableListOf<TocEntry>()
 
@@ -529,6 +556,8 @@ class ReflowableBookEngine(
         val fontFace = settings.fontFace.effective()
         val customPath = settings.customFontPath
         val useCustomFont = fontFace == RflFontFace.CUSTOM_FOLDER && customPath.isNotBlank()
+        val hasExplicitFontFace = useCustomFont || fontFace != RflFontFace.BOOK_DEFAULT
+
         val fontFaceCss = when {
             useCustomFont -> {
                 val fName = if (customPath.startsWith("content://")) {
@@ -574,7 +603,7 @@ class ReflowableBookEngine(
         }
 
         // Headings, spans and inline styles must not override the chosen face.
-        val fontInheritCss = if (fontFace != RflFontFace.BOOK_DEFAULT) {
+        val fontInheritCss = if (hasExplicitFontFace) {
             "#kb-flow *:not(pre):not(code):not(kbd):not(samp) { font-family: inherit !important; }"
         } else {
             ""
@@ -591,9 +620,10 @@ class ReflowableBookEngine(
         val isHorizontalPaginated = !isRfxl && settings.displayMode == RflDisplayMode.PAGE
 
         val bodyEl = doc.body()
-        // Horizontal paged mode uses <body> directly as the multi-column pager (mirrors
-        // KrazySuite's BooksReaderActivity). Page 1 is then visible from CSS alone even if the
-        // JS bridge is delayed or blocked. Only scroll mode needs the clip/flow wrapper.
+        // Scroll mode lays content out inside #kb-clip/#kb-flow. Horizontal PAGE mode keeps
+        // <body> as the multi-column pager: nested multicol fragmentainers do not paint
+        // reliably in Android WebView (the blank-page regression), so paging stays on body.
+        // Both modes still share the exact same typography and margin values below.
         if (!isRfxl && !isHorizontalPaginated && bodyEl != null && doc.getElementById("kb-clip") == null) {
             val bodyChildrenHtml = bodyEl.html()
             bodyEl.html("<div id=\"kb-clip\"><div id=\"kb-flow\">$bodyChildrenHtml</div></div>")
@@ -619,10 +649,14 @@ class ReflowableBookEngine(
         } else if (isHorizontalPaginated) {
             val padHRem = mLeft + mRight
             val padVRem = mTop + mBottom
-            // <body> is the multi-column pager (mirrors KrazySuite). column-width = 100vw - padH
-            // and column-gap = padH, so exactly one page-wide column fits inside the padding and
-            // every further column overflows to the right. Page stride therefore equals 100vw.
-            // Page 1 renders from this CSS alone, before any JS/message bridging runs.
+            val fontInheritRule = if (hasExplicitFontFace) {
+                "body *:not(pre):not(code):not(kbd):not(samp) { font-family: inherit !important; }"
+            } else {
+                ""
+            }
+            // <body> is the multi-column pager. Typography/margins use the exact same
+            // rem/em values that scroll mode applies to #kb-flow; only the viewport and
+            // column geometry are expressed in px (CSS fallback here + bridge script).
             """
             $fontFaceCss
             html {
@@ -632,6 +666,9 @@ class ReflowableBookEngine(
                 height: 100vh !important;
                 overflow: hidden !important;
                 background-color: $primaryBg !important;
+                -webkit-text-size-adjust: 100% !important;
+                text-size-adjust: 100% !important;
+                font-size: 16px !important;
             }
             body {
                 margin: 0 !important;
@@ -655,8 +692,8 @@ class ReflowableBookEngine(
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 $fontFamilyRule
-                font-size: ${fontSizeEm}em !important;
-                line-height: ${lineHeightEm}em !important;
+                font-size: ${fontSizeEm}rem !important;
+                line-height: $lineHeightEm !important;
                 $hyphensCss
                 overflow-wrap: break-word !important;
                 word-wrap: break-word !important;
@@ -668,12 +705,13 @@ class ReflowableBookEngine(
                 page-break-after: auto !important;
                 column-span: none !important;
             }
-            body p, body li, body blockquote, body div, body section, body article {
+            body p, body li, body blockquote, body div, body section, body article, body span {
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
-                ${if (fontFace != RflFontFace.BOOK_DEFAULT) "font-family: inherit !important;" else ""}
+                font-size: inherit !important;
+                line-height: inherit !important;
             }
-            ${if (fontFace != RflFontFace.BOOK_DEFAULT) "body *:not(pre):not(code):not(kbd):not(samp) { font-family: inherit !important; }" else ""}
+            $fontInheritRule
             body p {
                 margin-top: 0 !important;
                 margin-bottom: ${paraSpacingEm}em !important;
@@ -695,7 +733,8 @@ class ReflowableBookEngine(
             html, body {
                 max-width: 100vw !important;
             }
-            body > div, body > section, body > article, body > main, body > table {
+            body > div, body > section, body > article, body > main, body > table,
+            body div, body section, body article, body main {
                 max-width: 100% !important;
                 box-sizing: border-box !important;
             }
@@ -708,11 +747,28 @@ class ReflowableBookEngine(
                 break-after: avoid !important;
                 page-break-after: avoid !important;
             }
-            body img, body svg, body video {
+            /* Prevent multi-column fragmentainers from slicing images across columns
+               or clipping them outside the usable column height (--kb-colh). */
+            html body img, html body svg, html body video, html body canvas {
+                display: block !important;
                 max-width: 100% !important;
-                max-height: calc(100vh - ${padVRem + 1f}rem) !important;
+                width: auto !important;
+                max-height: var(--kb-colh, calc(100vh - ${padVRem}rem - 4px)) !important;
+                height: auto !important;
+                object-fit: contain !important;
+                margin-left: auto !important;
+                margin-right: auto !important;
+                break-inside: avoid !important;
+                page-break-inside: avoid !important;
+            }
+            html body figure, html body picture, html body .image, html body .illustration {
+                display: block !important;
+                max-width: 100% !important;
+                max-height: var(--kb-colh, calc(100vh - ${padVRem}rem - 4px)) !important;
                 width: auto !important;
                 height: auto !important;
+                min-height: 0 !important;
+                overflow: hidden !important;
                 break-inside: avoid !important;
                 page-break-inside: avoid !important;
             }
@@ -739,7 +795,7 @@ class ReflowableBookEngine(
             } else {
                 ""
             }
-            val bodyFontOverride = if (fontFace != RflFontFace.BOOK_DEFAULT) {
+            val bodyFontOverride = if (hasExplicitFontFace) {
                 "font-family: inherit !important;"
             } else {
                 ""
@@ -753,14 +809,29 @@ class ReflowableBookEngine(
                 margin: 0 !important;
                 padding: 0 !important;
                 box-sizing: border-box !important;
+                -webkit-text-size-adjust: 100% !important;
+                text-size-adjust: 100% !important;
+                font-size: 16px !important;
             }
-            #kb-clip, #kb-flow {
+            #kb-clip {
+                background-color: transparent !important;
+                color: $textHexCss !important;
+                -webkit-text-fill-color: $textHexCss !important;
+                box-sizing: border-box !important;
+                overflow-wrap: break-word;
+            }
+            /* Typography and margins belong to the inner flow ONLY. Applying the
+               same em-based font-size and rem padding to both #kb-clip and its
+               child #kb-flow multiplied the user's font size (em compounds) and
+               doubled every margin, so scrolled text drifted far away from the
+               value shown in the settings sheet and from Page mode. */
+            #kb-flow {
                 background-color: transparent !important;
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
                 $fontFamilyRule
-                font-size: ${fontSizeEm}em !important;
-                line-height: ${lineHeightEm}em !important;
+                font-size: ${fontSizeEm}rem !important;
+                line-height: $lineHeightEm !important;
                 $hyphensCss
                 padding: ${mTop}rem ${mRight}rem ${mBottom}rem ${mLeft}rem !important;
                 box-sizing: border-box !important;
@@ -802,6 +873,7 @@ class ReflowableBookEngine(
                 window.__krazyPageIndex = 0;
                 window.__krazyTotalPages = 0;
                 window.__krazyCols = $colsCfg;
+                window.__krazyStride = 0;
                 var __measureTimer = 0;
 
                 var CFG = { mt: $mTop, mb: $mBottom, ml: $mLeft, mr: $mRight };
@@ -814,32 +886,41 @@ class ReflowableBookEngine(
                     return fs;
                 }
 
+                function pagerEl() { return document.body; }
+
                 // Apply explicit pixel geometry so the multi-column fragmentainer is exactly the
-                // viewport height. Without this, a bad vh resolution or a book stylesheet override
-                // collapses the column height to a single line and text spills sideways forever.
+                // viewport height. Padding/typography stay in CSS (rem/em) so PAGE mode matches
+                // scroll mode exactly; only viewport and column geometry are set in px here.
                 function applyBodyLayout() {
                     if (!window.__krazyHorizontalMode) return false;
-                    var b = document.body;
+                    var b = pagerEl();
                     if (!b) return false;
                     var w = viewW();
                     var h = viewH();
                     if (w < 50 || h < 50) return false;
                     var rem = remPx();
-                    var ml = CFG.ml * rem, mr = CFG.mr * rem, mt = CFG.mt * rem, mb = CFG.mb * rem;
+                    var ml = Math.round(CFG.ml * rem), mr = Math.round(CFG.mr * rem);
+                    var mt = Math.round(CFG.mt * rem), mb = Math.round(CFG.mb * rem);
                     var gap = ml + mr;
                     var colW = Math.max(40, w - gap);
                     var de = document.documentElement;
                     put(de, 'width', w + 'px');
                     put(de, 'height', h + 'px');
                     put(de, 'overflow', 'hidden');
+                    put(de, '--kb-colh', Math.max(40, h - mt - mb - 4) + 'px');
                     put(b, 'box-sizing', 'border-box');
                     put(b, 'display', 'block');
                     put(b, 'float', 'none');
                     put(b, 'margin', '0');
-                    put(b, 'padding', mt + 'px ' + mr + 'px ' + mb + 'px ' + ml + 'px');
+                    put(b, 'padding-top', mt + 'px');
+                    put(b, 'padding-bottom', mb + 'px');
+                    put(b, 'padding-left', ml + 'px');
+                    put(b, 'padding-right', mr + 'px');
                     put(b, 'width', w + 'px');
                     put(b, 'height', h + 'px');
+                    put(b, 'max-width', w + 'px');
                     put(b, 'overflow', 'visible');
+                    put(b, 'transform', 'none');
                     put(b, 'column-count', 'auto');
                     put(b, '-webkit-column-count', 'auto');
                     put(b, 'column-width', colW + 'px');
@@ -848,8 +929,14 @@ class ReflowableBookEngine(
                     put(b, '-webkit-column-gap', gap + 'px');
                     put(b, 'column-fill', 'auto');
                     put(b, '-webkit-column-fill', 'auto');
+                    window.__krazyStride = colW + gap;
                     window.__krazyTotalPages = 0;
                     return true;
+                }
+
+                function strideWidth() {
+                    if (window.__krazyStride > 0) return window.__krazyStride;
+                    return viewW();
                 }
 
                 function notify(idx, total) {
@@ -860,20 +947,10 @@ class ReflowableBookEngine(
                     } catch (e) {}
                 }
 
-                function strideWidth() {
-                    try {
-                        var cs = window.getComputedStyle(document.body);
-                        var cw = parseFloat(cs.columnWidth) || 0;
-                        var gap = parseFloat(cs.columnGap) || 0;
-                        if (cw > 0) return cw + gap;
-                    } catch (e) {}
-                    return viewW();
-                }
-
                 function totalColumnWidth() {
-                    var b = document.body;
+                    var b = pagerEl();
                     if (!b) return 0;
-                    var w = Math.max(b.scrollWidth || 0, b.offsetWidth || 0);
+                    var w = Math.max(b.scrollWidth || 0, b.offsetWidth || 0, b.clientWidth || 0);
                     try {
                         var box = b.getBoundingClientRect();
                         var kids = b.children || [];
@@ -912,11 +989,11 @@ class ReflowableBookEngine(
                 }
 
                 function applyPage(idx, total) {
-                    var b = document.body;
+                    var b = pagerEl();
                     if (!b) return;
                     if (window.__krazyHorizontalMode) {
                         var stride = strideWidth();
-                        var x = idx > 0 ? (-idx * stride) : 0;
+                        var x = idx > 0 ? Math.round(-idx * stride) : 0;
                         b.style.transform = 'translateX(' + x + 'px)';
                         b.style.webkitTransform = 'translateX(' + x + 'px)';
                     }
@@ -1398,8 +1475,7 @@ class ReflowableBookEngine(
         val zf = epubArchive ?: return emptyList()
         return zf.entries.filter { entry ->
             val lower = entry.path.lowercase(Locale.ROOT)
-            !entry.isDirectory && (lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".svg"))
+            !entry.isDirectory && imageExtensions.any { lower.endsWith(".$it") }
         }.map { it.path }
     }
 
@@ -1463,7 +1539,8 @@ class ReflowableBookEngine(
     private data class ParsedOpf(
         val metadata: BookMetadata,
         val spineHrefs: List<String>,
-        val navOrNcxHref: String?
+        val navOrNcxHref: String?,
+        val coverHref: String?
     )
 
     private fun parseOpf(bytes: ByteArray, fallbackName: String): ParsedOpf {
@@ -1477,7 +1554,10 @@ class ReflowableBookEngine(
         var language = ""
         var description = ""
         var isRfxl = false
+        var coverMetaId: String? = null
+        var coverPropHref: String? = null
         val manifest = LinkedHashMap<String, String>()
+        val manifestMedia = LinkedHashMap<String, String>()
         val spineIds = mutableListOf<String>()
         var navHref: String? = null
         var ncxHref: String? = null
@@ -1496,6 +1576,9 @@ class ReflowableBookEngine(
                     val metaName = el.attr("name").trim()
                     val content = el.attr("content").trim()
                     if (metaName == "calibre:series" && content.isNotBlank()) series = content
+                    if (metaName.equals("cover", ignoreCase = true) && content.isNotBlank()) {
+                        coverMetaId = content
+                    }
                     if (prop == "rendition:layout" && el.text().trim().equals("pre-paginated", true)) {
                         isRfxl = true
                     }
@@ -1507,7 +1590,9 @@ class ReflowableBookEngine(
                     val media = el.attr("media-type").trim()
                     if (id.isNotBlank() && href.isNotBlank()) {
                         manifest[id] = href
+                        manifestMedia[id] = media
                         if ("nav" in props) navHref = href
+                        if ("cover-image" in props && coverPropHref == null) coverPropHref = href
                         if (media.contains("ncx", ignoreCase = true)) ncxHref = href
                     }
                 }
@@ -1516,6 +1601,16 @@ class ReflowableBookEngine(
                 }
             }
         }
+
+        val coverHref = coverPropHref
+            ?: coverMetaId?.let { manifest[it] }
+            ?: manifest.entries.firstOrNull { (id, href) ->
+                val media = manifestMedia[id].orEmpty().lowercase(Locale.ROOT)
+                media.startsWith("image/") && (
+                    id.contains("cover", ignoreCase = true) ||
+                        href.contains("cover", ignoreCase = true)
+                    )
+            }?.value
 
         val spineHrefs = spineIds.mapNotNull { manifest[it] }
         val meta = BookMetadata(
@@ -1530,7 +1625,7 @@ class ReflowableBookEngine(
             format = BookFormat.EPUB,
             isFixedLayoutRfxl = isRfxl
         )
-        return ParsedOpf(meta, spineHrefs, navHref ?: ncxHref)
+        return ParsedOpf(meta, spineHrefs, navHref ?: ncxHref, coverHref)
     }
 
     private fun parseOutlineTitles(bytes: ByteArray): Map<String, String> {
@@ -1571,6 +1666,7 @@ class ReflowableBookEngine(
         resourceMap.clear()
         mobiResourceFiles.clear()
         customFontRegistry.clear()
+        resolvedCoverPath = null
         synchronized(assetByteCacheLock) {
             assetByteCache.clear()
             assetByteCacheSize = 0L

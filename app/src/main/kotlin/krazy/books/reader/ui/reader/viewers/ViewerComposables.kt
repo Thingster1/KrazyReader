@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -113,6 +112,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import androidx.compose.foundation.layout.aspectRatio
+
 
 object ConditionalCutPaste {
     fun shouldShowCutPaste(hasEditableInputFocus: Boolean): Boolean = hasEditableInputFocus
@@ -457,7 +458,6 @@ fun ReflowableViewerSurface(
 ) {
     val html by host.currentHtml.collectAsState()
     val meta by host.metadataFlow.collectAsState()
-    val settingsTick by host.settingsTick.collectAsState()
     val turnEpoch by host.turnEpoch.collectAsState()
     val curlBitmap by host.curlSnapshot.collectAsState()
     val scope = rememberCoroutineScope()
@@ -494,8 +494,6 @@ fun ReflowableViewerSurface(
         }
     }
 
-    // The engine may not exist yet when this is first composed, so resolve it per request
-    // instead of capturing a null handler once.
     val assetLoader = remember(host) {
         WebViewAssetLoader.Builder()
             .addPathHandler(
@@ -506,14 +504,8 @@ fun ReflowableViewerSurface(
     }
 
     val locator by host.locatorFlow.collectAsState()
-    // Rebuild the chapter whenever the *effective* preferences change, not only
-    // when a settings sheet bumps settingsTick. On first open the settings
-    // DataStore can emit after the host has already rendered its initial
-    // chapter, which used to leave the book styled with stale defaults until a
-    // chapter change forced a reload.
     LaunchedEffect(
         rflSettings,
-        settingsTick,
         securitySettings.allowBookJs,
         toolbarSettings.contrastRatio,
         toolbarSettings.eyeComfortMode
@@ -595,7 +587,6 @@ fun ReflowableViewerSurface(
                 PageTurnAnimation.NONE, PageTurnAnimation.CURL -> Unit
                 PageTurnAnimation.FADE -> alpha = 0.25f + 0.75f * p
                 PageTurnAnimation.SLIDE -> {
-                    // PAGE mode is always horizontal.
                     if (rflSettings.displayMode == RflDisplayMode.PAGE || rflSettings.direction == PageDirection.HORIZONTAL) {
                         translationX = turnDir * (1f - p) * size.width * 0.35f
                     } else {
@@ -695,7 +686,6 @@ fun ReflowableViewerSurface(
                                     val dy = e2.y - e1.y
                                     val distThreshold = latestSwipeThreshold.value
                                     val minVel = latestFlingVelocity.value
-                                    // PAGE mode is always horizontal; vertical page flings no longer exist.
                                     if (latestDisplayMode.value == RflDisplayMode.PAGE ||
                                         latestDirection.value == PageDirection.HORIZONTAL
                                     ) {
@@ -725,7 +715,26 @@ fun ReflowableViewerSurface(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                view?.evaluateJavascript("if(window.krazyMeasure){ window.krazyMeasure(); }", null)
+                                val atEnd = host.pendingStartAtEnd
+                                val prog = host.pendingProgress
+                                val anchor = host.pendingAnchorId
+                                host.pendingStartAtEnd = false
+                                host.pendingProgress = 0f
+                                host.pendingAnchorId = null
+                                val js = buildString {
+                                    append("if(window.krazyMeasure){window.krazyMeasure();}")
+                                    if (atEnd) {
+                                        append("if(window.krazyGoLastSubPage){window.krazyGoLastSubPage();}")
+                                    } else if (!anchor.isNullOrBlank()) {
+                                        val safeAnchor = anchor.replace("'", "\\'")
+                                        append("if(!window.krazyScrollToAnchor || !window.krazyScrollToAnchor('$safeAnchor')){")
+                                        if (prog > 0f) append("if(window.krazyGoToProgress){window.krazyGoToProgress($prog);}")
+                                        append("}")
+                                    } else if (prog > 0f) {
+                                        append("if(window.krazyGoToProgress){window.krazyGoToProgress($prog);}")
+                                    }
+                                }
+                                view?.evaluateJavascript(js, null)
                             }
 
                             override fun shouldOverrideUrlLoading(
@@ -751,8 +760,6 @@ fun ReflowableViewerSurface(
                     val tagKey = "${locator.chapterIndex}:${html.hashCode()}:${html.length}"
                     if (html.isNotBlank() && wv.tag != tagKey) {
                         wv.tag = tagKey
-                        // Resolve against the chapter's own folder so any relative
-                        // reference we did not rewrite still lands in the right place.
                         val baseUrl = host.engine?.assetBaseForChapter(locator.chapterIndex)
                             ?: "https://appassets.androidplatform.net/book/"
                         wv.loadDataWithBaseURL(
