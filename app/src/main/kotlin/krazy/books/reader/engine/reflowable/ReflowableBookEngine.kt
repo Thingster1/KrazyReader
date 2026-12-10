@@ -466,6 +466,31 @@ class ReflowableBookEngine(
         }
         rewriteChapterResourceUrls(doc, chapterHref)
 
+        // Native lazy-loading only decodes media when it intersects the scroll
+        // viewport. PAGE mode never scrolls (it slides the multi-column body with
+        // a transform), so a `loading="lazy"` image past page one is never
+        // considered visible and stays blank forever. Load everything eagerly.
+        doc.select("[loading]").forEach { el ->
+            if (el.localTagName() in setOf("img", "iframe", "video", "audio", "source", "track", "embed")) {
+                el.removeAttr("loading")
+            }
+        }
+        // Some EPUB generators defer the real URL into a data-* attribute for a
+        // JavaScript lazy-loader. With book JS disabled those images never load,
+        // so promote the deferred source into the real one.
+        doc.select("img").forEach { img ->
+            if (img.attr("src").isBlank()) {
+                val deferred = listOf(
+                    "data-src", "data-original", "data-lazy-src", "data-original-src"
+                ).firstNotNullOfOrNull { key ->
+                    img.attr(key).takeIf { it.isNotBlank() }
+                }
+                if (deferred != null) {
+                    img.attr("src", toAssetUrl(deferred, normalizeRelativePath(chapterHref).substringBeforeLast('/', "")))
+                }
+            }
+        }
+
         val effectiveLang = settings.hyphenationLanguage.ifBlank { metadata.language.ifBlank { "en" } }
         doc.selectFirst("html")?.attr("lang", effectiveLang)
 
@@ -775,6 +800,7 @@ class ReflowableBookEngine(
                 window.__krazyReaderInstalled = true;
                 window.__krazyHorizontalMode = $horizontalModeFlag;
                 window.__krazyPageIndex = 0;
+                window.__krazyTotalPages = 0;
                 window.__krazyCols = $colsCfg;
                 var __measureTimer = 0;
 
@@ -822,6 +848,7 @@ class ReflowableBookEngine(
                     put(b, '-webkit-column-gap', gap + 'px');
                     put(b, 'column-fill', 'auto');
                     put(b, '-webkit-column-fill', 'auto');
+                    window.__krazyTotalPages = 0;
                     return true;
                 }
 
@@ -868,6 +895,17 @@ class ReflowableBookEngine(
                     return Math.max(1, Math.round(sw / stride));
                 }
 
+                // Page turns must be instant. Measuring the full multi-column
+                // layout forces a synchronous reflow of every body child, so it
+                // is only done when the layout can actually have changed (measure
+                // pass, resize, image/font load) and cached for navigation.
+                function cachedPages() {
+                    if (!window.__krazyHorizontalMode) return 1;
+                    if (window.__krazyTotalPages > 0) return window.__krazyTotalPages;
+                    window.__krazyTotalPages = countPages();
+                    return window.__krazyTotalPages;
+                }
+
                 function clampPage(n, total) {
                     var t = Math.max(1, total | 0);
                     return Math.max(0, Math.min(t - 1, n | 0));
@@ -891,7 +929,8 @@ class ReflowableBookEngine(
                         return 1;
                     }
                     applyBodyLayout();
-                    var total = countPages();
+                    window.__krazyTotalPages = countPages();
+                    var total = window.__krazyTotalPages;
                     window.__krazyPageIndex = clampPage(window.__krazyPageIndex, total);
                     applyPage(window.__krazyPageIndex, total);
                     return total;
@@ -899,7 +938,7 @@ class ReflowableBookEngine(
 
                 window.krazyGoSubPage = function(idx) {
                     if (!window.__krazyHorizontalMode) return false;
-                    var total = countPages();
+                    var total = cachedPages();
                     window.__krazyPageIndex = clampPage(idx, total);
                     applyPage(window.__krazyPageIndex, total);
                     return true;
@@ -907,7 +946,7 @@ class ReflowableBookEngine(
 
                 window.krazyNextSubPage = function() {
                     if (!window.__krazyHorizontalMode) return false;
-                    var total = countPages();
+                    var total = cachedPages();
                     if (window.__krazyPageIndex + 1 < total) {
                         window.__krazyPageIndex += 1;
                         applyPage(window.__krazyPageIndex, total);
@@ -919,7 +958,7 @@ class ReflowableBookEngine(
                 window.krazyPrevSubPage = function() {
                     if (!window.__krazyHorizontalMode) return false;
                     if (window.__krazyPageIndex > 0) {
-                        var total = countPages();
+                        var total = cachedPages();
                         window.__krazyPageIndex -= 1;
                         applyPage(window.__krazyPageIndex, total);
                         return true;
@@ -929,7 +968,7 @@ class ReflowableBookEngine(
 
                 window.krazyGoToProgress = function(fraction) {
                     if (!window.__krazyHorizontalMode) return false;
-                    var total = countPages();
+                    var total = cachedPages();
                     var frac = Math.max(0, Math.min(1, Number(fraction) || 0));
                     return window.krazyGoSubPage(Math.min(total - 1, Math.floor(frac * total)));
                 };

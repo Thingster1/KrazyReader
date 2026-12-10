@@ -14,6 +14,7 @@ import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ComicLayoutMode
 import krazy.books.reader.model.Locator
+import krazy.books.reader.model.PageTurnAnimation
 import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.TocEntry
 import krazy.books.reader.model.ViewerCategory
@@ -249,22 +250,30 @@ class ReflowableViewerHost(
     override suspend fun next(): Boolean {
         val s = settingsRepo.rflSettings.value
         val wv = webViewRef
+        val wantCurl = needsCurlSnapshot()
+        // Capture the snapshot BEFORE the page moves, otherwise the curl texture
+        // is the already-turned page and the animation looks like nothing happened.
+        if (wantCurl) captureTurnSnapshot()
         // PAGE mode is always horizontal pagination (direction no longer gates it).
         if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
             val movedInChapter = withContext(Dispatchers.Main) {
                 evaluateJsBoolean(wv, "window.krazyNextSubPage && window.krazyNextSubPage()")
             }
             if (movedInChapter) {
-                captureTurnSnapshot()
                 lastTurnDirection = 1
                 _turnEpoch.value += 1
                 return true
             }
         }
-        val total = engine?.chapters?.size ?: return false
+        val total = engine?.chapters?.size ?: run {
+            if (wantCurl) clearCurlSnapshot()
+            return false
+        }
         val current = _locator.value.chapterIndex
-        if (current + 1 >= total) return false
-        captureTurnSnapshot()
+        if (current + 1 >= total) {
+            if (wantCurl) clearCurlSnapshot()
+            return false
+        }
         lastTurnDirection = 1
         _turnEpoch.value += 1
         loadChapter(current + 1)
@@ -274,25 +283,31 @@ class ReflowableViewerHost(
     override suspend fun prev(): Boolean {
         val s = settingsRepo.rflSettings.value
         val wv = webViewRef
+        val wantCurl = needsCurlSnapshot()
+        if (wantCurl) captureTurnSnapshot()
         if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
             val movedInChapter = withContext(Dispatchers.Main) {
                 evaluateJsBoolean(wv, "window.krazyPrevSubPage && window.krazyPrevSubPage()")
             }
             if (movedInChapter) {
-                captureTurnSnapshot()
                 lastTurnDirection = -1
                 _turnEpoch.value += 1
                 return true
             }
         }
         val current = _locator.value.chapterIndex
-        if (current <= 0) return false
-        captureTurnSnapshot()
+        if (current <= 0) {
+            if (wantCurl) clearCurlSnapshot()
+            return false
+        }
         lastTurnDirection = -1
         _turnEpoch.value += 1
         loadChapter(current - 1)
         return true
     }
+
+    private fun needsCurlSnapshot(): Boolean =
+        settingsRepo.animationSettings.value.pageTurnAnimation == PageTurnAnimation.CURL
 
     override suspend fun goTo(locator: Locator) {
         lastTurnDirection = 0
