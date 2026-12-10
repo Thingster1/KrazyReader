@@ -670,7 +670,7 @@ class ReflowableBookEngine(
                 text-size-adjust: 100% !important;
                 font-size: 16px !important;
             }
-            body {
+            html body {
                 margin: 0 !important;
                 padding: ${mTop}rem ${mRight}rem ${mBottom}rem ${mLeft}rem !important;
                 box-sizing: border-box !important;
@@ -747,6 +747,7 @@ class ReflowableBookEngine(
                 break-after: avoid !important;
                 page-break-after: avoid !important;
             }
+<<<<<<< HEAD
             /* Prevent multi-column fragmentainers from slicing images across columns
                or clipping them outside the usable column height (--kb-colh). */
             html body img, html body svg, html body video, html body canvas {
@@ -771,6 +772,26 @@ class ReflowableBookEngine(
                 overflow: hidden !important;
                 break-inside: avoid !important;
                 page-break-inside: avoid !important;
+=======
+            /* Replaced content cannot split, so forcing break-inside:avoid on an
+               image taller than the column made Chromium drop it from the column
+               flow entirely (the "pictures never show in Page mode" bug). Cap the
+               height to the usable column height, let it scale naturally, and do
+               not request an avoid-break on the image itself. */
+            html body img, html body svg, html body video {
+                max-width: 100% !important;
+                max-height: calc(100vh - ${padVRem}rem) !important;
+                height: auto !important;
+                object-fit: contain !important;
+                break-inside: auto !important;
+                page-break-inside: auto !important;
+            }
+            /* Same trap can be inherited from the book's figure/picture wrapper. */
+            html body figure, html body picture {
+                max-width: 100% !important;
+                break-inside: auto !important;
+                page-break-inside: auto !important;
+>>>>>>> 14587e882ea441ad5d92cf3c5049df6e70c7a151
             }
             body pre, body code {
                 white-space: pre-wrap !important;
@@ -812,6 +833,7 @@ class ReflowableBookEngine(
                 -webkit-text-size-adjust: 100% !important;
                 text-size-adjust: 100% !important;
                 font-size: 16px !important;
+<<<<<<< HEAD
             }
             #kb-clip {
                 background-color: transparent !important;
@@ -820,6 +842,16 @@ class ReflowableBookEngine(
                 box-sizing: border-box !important;
                 overflow-wrap: break-word;
             }
+=======
+            }
+            #kb-clip {
+                background-color: transparent !important;
+                color: $textHexCss !important;
+                -webkit-text-fill-color: $textHexCss !important;
+                box-sizing: border-box !important;
+                overflow-wrap: break-word;
+            }
+>>>>>>> 14587e882ea441ad5d92cf3c5049df6e70c7a151
             /* Typography and margins belong to the inner flow ONLY. Applying the
                same em-based font-size and rem padding to both #kb-clip and its
                child #kb-flow multiplied the user's font size (em compounds) and
