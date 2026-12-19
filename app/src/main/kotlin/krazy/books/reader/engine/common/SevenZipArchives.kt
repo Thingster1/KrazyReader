@@ -8,6 +8,7 @@ import net.sf.sevenzipjbinding.ArchiveFormat
 import net.sf.sevenzipjbinding.ExtractOperationResult
 import net.sf.sevenzipjbinding.IInArchive
 import net.sf.sevenzipjbinding.IInStream
+import net.sf.sevenzipjbinding.IOutCreateArchiveZip
 import net.sf.sevenzipjbinding.IOutCreateCallback
 import net.sf.sevenzipjbinding.IOutItemZip
 import net.sf.sevenzipjbinding.ISequentialInStream
@@ -195,12 +196,25 @@ object SevenZipArchives {
 
     fun writeZip(file: File, items: List<SevenZipOutputItem>) {
         ensureInitialized()
-        val randomAccessFile = RandomAccessFile(file, "rw")
-        val outStream = RandomAccessFileOutStream(randomAccessFile)
-        val outArchive = SevenZip.openOutArchiveZip()
+        val mimeIndex = items.indexOfFirst { it.path == "mimetype" }
+        require(mimeIndex >= 0) { "ZIP output requires a mimetype entry" }
+        val ordered = ArrayList<SevenZipOutputItem>(items.size)
+        ordered.add(items[mimeIndex])
+        items.forEachIndexed { idx, item ->
+            if (idx != mimeIndex && item.path != "mimetype") ordered.add(item)
+        }
+
+        var randomAccessFile: RandomAccessFile? = null
+        var outStream: RandomAccessFileOutStream? = null
+        var outArchive: IOutCreateArchiveZip? = null
         try {
-            outArchive.setLevel(0)
-            outArchive.createArchive(outStream, items.size, object : IOutCreateCallback<IOutItemZip> {
+            randomAccessFile = RandomAccessFile(file, "rw")
+            randomAccessFile.setLength(0L)
+            outStream = RandomAccessFileOutStream(randomAccessFile)
+            val archive = SevenZip.openOutArchiveZip()
+            outArchive = archive
+            archive.setLevel(0)
+            archive.createArchive(outStream, ordered.size, object : IOutCreateCallback<IOutItemZip> {
                 override fun setTotal(total: Long) = Unit
                 override fun setCompleted(complete: Long) = Unit
                 override fun setOperationResult(operationResultOk: Boolean) {
@@ -212,17 +226,26 @@ object SevenZipArchives {
                     outItemFactory: OutItemFactory<IOutItemZip>
                 ): IOutItemZip {
                     val item = outItemFactory.createOutItem()
-                    item.setPropertyPath(items[index].path)
-                    item.setDataSize(items[index].data.size.toLong())
+                    item.setPropertyPath(ordered[index].path)
+                    item.setDataSize(ordered[index].data.size.toLong())
                     return item
                 }
 
                 override fun getStream(index: Int): ISequentialInStream =
-                    InputStreamSequentialInStream(ByteArrayInputStream(items[index].data))
+                    InputStreamSequentialInStream(ByteArrayInputStream(ordered[index].data))
             })
-        } finally {
-            runCatching { outArchive.close() }
-            runCatching { outStream.close() }
+            archive.close()
+            outArchive = null
+            outStream.close()
+            outStream = null
+            randomAccessFile.close()
+            randomAccessFile = null
+        } catch (t: Throwable) {
+            runCatching { outArchive?.close() }
+            runCatching { outStream?.close() }
+            runCatching { randomAccessFile?.close() }
+            runCatching { file.delete() }
+            throw t
         }
     }
 

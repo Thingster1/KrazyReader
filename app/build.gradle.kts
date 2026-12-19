@@ -183,6 +183,7 @@ dependencies {
   implementation(libs.androidsvg.aar)
   implementation(libs.bouncycastle.prov)
   implementation(libs.jsoup)
+  implementation(libs.xz)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

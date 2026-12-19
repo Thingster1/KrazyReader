@@ -6,7 +6,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,6 +61,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -85,9 +85,11 @@ import krazy.books.reader.data.db.BookEntity
 import krazy.books.reader.data.db.BookmarkEntity
 import krazy.books.reader.data.db.ChapterStatEntity
 import krazy.books.reader.data.db.ReadingSessionEntity
+import krazy.books.reader.engine.reflowable.ChapterMeasurement
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
 import krazy.books.reader.engine.reflowable.MarkdownBlock
 import krazy.books.reader.engine.reflowable.MarkdownRenderer
+import krazy.books.reader.engine.reflowable.MeasuredTocEntry
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.Locator
 import krazy.books.reader.model.TocEntry
@@ -95,6 +97,7 @@ import krazy.books.reader.services.dictionary.DictionaryDefinition
 import krazy.books.reader.services.dictionary.DictionaryEngine
 import krazy.books.reader.services.sync.CloudSyncManager
 import krazy.books.reader.ui.components.CoverImage
+import krazy.books.reader.ui.components.DictionaryPager
 import krazy.books.reader.ui.components.KrazyTooltipIconButton
 import krazy.books.reader.ui.components.MetadataLinkText
 import krazy.books.reader.ui.components.MetadataShelfField
@@ -123,6 +126,8 @@ fun CompanionOverlay(
     bookmarks: List<BookmarkEntity>,
     chapterStats: List<ChapterStatEntity>,
     tocEntries: List<TocEntry>,
+    measuredTocEntries: List<MeasuredTocEntry> = emptyList(),
+    chapterMeasurements: List<ChapterMeasurement> = emptyList(),
     extractedImageNames: List<String>,
     recentSessions: List<ReadingSessionEntity>,
     dictionaryEngine: DictionaryEngine,
@@ -144,6 +149,7 @@ fun CompanionOverlay(
     var librarySearchQuery by remember { mutableStateOf("") }
     var dictQuery by remember(initialDictQuery) { mutableStateOf(initialDictQuery) }
     var dictResults by remember { mutableStateOf<List<DictionaryDefinition>>(emptyList()) }
+    val loadedDictionaries by dictionaryEngine.loadedDictionaries.collectAsState()
 
     var noteTargetBook by remember(currentBook, allBooks) {
         mutableStateOf(currentBook ?: allBooks.firstOrNull())
@@ -240,16 +246,49 @@ fun CompanionOverlay(
             when {
                 selectedChildBook != null -> {
                     val child = selectedChildBook!!
-                    val childChapters = if (child.id == currentBook?.id && tocEntries.isNotEmpty()) {
-                        tocEntries.mapIndexed { idx, toc ->
-                            ChapterStatEntity(
-                                bookId = child.id,
-                                chapterIndex = idx,
-                                title = toc.title,
-                                wordCount = toc.wordCount,
-                                estimatedPages = toc.estimatedPages.coerceAtLeast(1),
-                                progressFraction = if (child.progressFraction >= (idx + 1f) / tocEntries.size) 1f else 0f
-                            )
+                    val childChapters = if (child.id == currentBook?.id) {
+                        when {
+                            chapterMeasurements.isNotEmpty() -> chapterMeasurements.map { m ->
+                                val fallbackTitle = tocEntries
+                                    .firstOrNull { it.locator.chapterIndex == m.chapterIndex }
+                                    ?.title
+                                    ?: "Chapter ${m.chapterIndex + 1}"
+                                ChapterStatEntity(
+                                    bookId = child.id,
+                                    chapterIndex = m.chapterIndex,
+                                    title = m.title.ifBlank { fallbackTitle },
+                                    wordCount = m.wordCount,
+                                    estimatedPages = m.estimatedPages.coerceAtLeast(1),
+                                    progressFraction = if (child.progressFraction >=
+                                        (m.chapterIndex + 1f) / chapterMeasurements.size.coerceAtLeast(1)
+                                    ) 1f else 0f
+                                )
+                            }
+                            measuredTocEntries.isNotEmpty() -> measuredTocEntries
+                                .distinctBy { it.chapterIndex }
+                                .map { m ->
+                                    ChapterStatEntity(
+                                        bookId = child.id,
+                                        chapterIndex = m.chapterIndex,
+                                        title = m.entry.title,
+                                        wordCount = m.wordCount,
+                                        estimatedPages = m.pages.coerceAtLeast(1),
+                                        progressFraction = if (child.progressFraction >=
+                                            (m.chapterIndex + 1f) / measuredTocEntries.size.coerceAtLeast(1)
+                                        ) 1f else 0f
+                                    )
+                                }
+                            tocEntries.isNotEmpty() -> tocEntries.mapIndexed { idx, toc ->
+                                ChapterStatEntity(
+                                    bookId = child.id,
+                                    chapterIndex = idx,
+                                    title = toc.title,
+                                    wordCount = toc.wordCount,
+                                    estimatedPages = toc.estimatedPages.coerceAtLeast(1),
+                                    progressFraction = if (child.progressFraction >= (idx + 1f) / tocEntries.size) 1f else 0f
+                                )
+                            }
+                            else -> chapterStats
                         }
                     } else chapterStats
                     CompanionBookChildDetail(
@@ -781,56 +820,35 @@ fun CompanionOverlay(
                         OutlinedTextField(
                             value = dictQuery,
                             onValueChange = { dictQuery = it },
-                            label = { Text("Query StarDict / slob / MDict / Babylon") },
+                            label = { Text("Search dictionaries") },
                             leadingIcon = { Icon(Icons.Default.Translate, contentDescription = null) },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("dictionary_query_input")
                         )
-                        LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxSize()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
                         ) {
-                            if (dictResults.isEmpty() && dictQuery.isNotBlank()) {
-                                item {
-                                    Text(
-                                        "No entry found for \"$dictQuery\". Try \"krazy\", \"palimpsest\", \"reflow\", or import a StarDict/slob/MDict/BGL file.",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
-                            } else {
-                                items(dictResults) { def ->
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .combinedClickable(
-                                                onClick = {},
-                                                onLongClick = { onLongPressDictResult(def) }
-                                            )
-                                            .testTag("dict_result_card")
-                                    ) {
-                                        Column(modifier = Modifier.padding(14.dp)) {
-                                            Text(
-                                                "${def.headword}  •  ${def.sourceName}",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(def.definition, style = MaterialTheme.typography.bodyMedium)
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                "Dictionary: ${def.sourceName} (long-press for actions)",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            DictionaryPager(
+                                results = dictResults,
+                                modifier = Modifier.fillMaxSize(),
+                                dictionaries = loadedDictionaries,
+                                emptyText = if (dictQuery.isBlank()) {
+                                    "Type a word to look it up in your installed dictionaries."
+                                } else {
+                                    "No entry found for \"$dictQuery\". Try another spelling or import a dictionary file."
+                                },
+                                onSaveDefinition = if (isInsideReader) {
+                                    { def -> onLongPressDictResult(def) }
+                                } else {
+                                    null
+                                },
+                                saveLabel = "Actions",
+                                testTagPrefix = "companion_dict"
+                            )
                         }
                     }
                 }

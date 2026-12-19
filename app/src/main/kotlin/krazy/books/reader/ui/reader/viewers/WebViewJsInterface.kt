@@ -21,7 +21,8 @@ class WebViewJsInterface(
     private val onTapAction: (String) -> Unit = {},
     private val onSwipeAction: (String) -> Unit = {},
     private val onSubPageChangedCallback: (Int, Int) -> Unit = { _, _ -> },
-    private val onSelectionBounds: (android.graphics.RectF) -> Unit = {}
+    private val onSelectionBounds: (android.graphics.RectF) -> Unit = {},
+    private val onThemeRequestCallback: () -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -55,6 +56,17 @@ class WebViewJsInterface(
     @JavascriptInterface
     fun onSubPageChanged(pageIndex: Int, totalPages: Int) {
         mainHandler.post { onSubPageChangedCallback(pageIndex, totalPages) }
+    }
+
+    @JavascriptInterface
+    fun onThemeRequested() {
+        mainHandler.post { onThemeRequestCallback() }
+    }
+
+
+    @JavascriptInterface
+    fun onThemeApplied() {
+        // Acknowledge only; nothing to do.
     }
 
     companion object {

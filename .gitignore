@@ -11,6 +11,7 @@
 .DS_Store
 /build
 /captures
+/public
 .externalNativeBuild
 .cxx
 local.properties

@@ -13,6 +13,7 @@ import krazy.books.reader.data.db.FormatCountTuple
 import krazy.books.reader.data.db.ShelfEntity
 import krazy.books.reader.data.db.WatchedFolderEntity
 import krazy.books.reader.data.scanner.StorageVolumeEnumerator
+import krazy.books.reader.engine.reflowable.AdaptivePaletteSource
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
 import krazy.books.reader.engine.reflowable.ExtractedPaletteColors
 import krazy.books.reader.engine.reflowable.WallpaperPreset
@@ -25,12 +26,16 @@ import krazy.books.reader.model.LibraryToolbarMode
 import krazy.books.reader.model.LibraryViewMode
 import krazy.books.reader.model.Locator
 import krazy.books.reader.model.RflSettings
+import krazy.books.reader.model.ReaderPageBackgroundSettings
+import krazy.books.reader.model.ReaderThemeSettings
+import krazy.books.reader.model.RflWallpaperMode
 import krazy.books.reader.model.ToolbarAppearanceMode
+import krazy.books.reader.model.withReaderTheme
 import krazy.books.reader.services.sync.CloudProvider
 import krazy.books.reader.services.sync.CloudSyncManager
 import krazy.books.reader.ui.components.MetadataShelfField
 import krazy.books.reader.ui.components.ShelfLinkQuery
-import krazy.books.reader.ui.components.WallpaperApplyAction
+import krazy.books.reader.ui.components.ApplyScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -72,6 +77,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val librarySettings: StateFlow<LibrarySettings> = settingsRepo.librarySettings
     val securitySettings = settingsRepo.securitySettings
     val toolbarSettings = settingsRepo.toolbarSettings
+    val readerTheme: StateFlow<ReaderThemeSettings> = settingsRepo.readerTheme
+    val readerPageBackground: StateFlow<ReaderPageBackgroundSettings> = settingsRepo.readerPageBackground
     val rflSettings: StateFlow<RflSettings> = settingsRepo.rflSettings
     val audioSettings = settingsRepo.audioSettings
 
@@ -129,10 +136,27 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            var cachedSource: AdaptivePaletteSource? = null
+            var cachedImageKey: Pair<String, String>? = null
             combine(librarySettings, toolbarSettings) { lib, tb -> lib to tb }.collect { (lib, tb) ->
-                if (lib.bgMode == LibraryBgMode.IMAGE_ADAPTIVE) {
-                    _extractedPalette.value = ContrastAndTexture.resolveAdaptivePalette(app, lib, tb)
+                if (lib.bgMode == LibraryBgMode.IMAGE_ADAPTIVE ||
+                    lib.bgMode == LibraryBgMode.IMAGE_DIRECT
+                ) {
+                    val imageKey = lib.bgImageUri to lib.selectedWallpaperPreset
+                    if (cachedImageKey != imageKey) {
+                        cachedSource = ContrastAndTexture.resolveAdaptivePaletteSource(app, lib)
+                        cachedImageKey = imageKey
+                    }
+                    _extractedPalette.value = cachedSource?.let { source ->
+                        ContrastAndTexture.deriveAdaptivePalette(
+                            source,
+                            targetRatio = tb.contrastRatio,
+                            eyeComfort = tb.eyeComfortMode
+                        )
+                    }
                 } else {
+                    cachedSource = null
+                    cachedImageKey = null
                     _extractedPalette.value = null
                 }
             }
@@ -349,63 +373,87 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             settingsRepo.updateLibrarySettings { s ->
                 val list = if (uriStr in s.customWallpaperUris) s.customWallpaperUris else s.customWallpaperUris + uriStr
                 s.copy(
-                    bgMode = LibraryBgMode.IMAGE_ADAPTIVE,
+                    bgMode = if (s.bgMode == LibraryBgMode.IMAGE_ADAPTIVE ||
+                        s.bgMode == LibraryBgMode.IMAGE_DIRECT
+                    ) s.bgMode else LibraryBgMode.IMAGE_ADAPTIVE,
                     bgImageUri = uriStr,
                     customWallpaperUris = list
                 )
             }
-            settingsRepo.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
         }
     }
 
-    fun applyWallpaperPreset(preset: WallpaperPreset, action: WallpaperApplyAction) {
+    fun applyWallpaperPreset(preset: WallpaperPreset, scope: ApplyScope) {
         viewModelScope.launch {
-            when (action) {
-                WallpaperApplyAction.PAGE_BACKGROUND -> {
-                    settingsRepo.updateLibrarySettings {
-                        it.copy(
-                            selectedWallpaperPreset = preset.id,
-                            bgImageUri = "",
-                            bgMode = LibraryBgMode.IMAGE_DIRECT
-                        )
-                    }
+            if (scope == ApplyScope.LIBRARY || scope == ApplyScope.BOTH) {
+                settingsRepo.updateLibrarySettings {
+                    it.copy(
+                        bgMode = if (it.bgMode == LibraryBgMode.IMAGE_ADAPTIVE ||
+                            it.bgMode == LibraryBgMode.IMAGE_DIRECT
+                        ) it.bgMode else LibraryBgMode.IMAGE_ADAPTIVE,
+                        selectedWallpaperPreset = preset.id,
+                        bgImageUri = ""
+                    )
                 }
-                WallpaperApplyAction.APP_THEME, WallpaperApplyAction.BOTH -> {
-                    settingsRepo.updateLibrarySettings {
-                        it.copy(
-                            selectedWallpaperPreset = preset.id,
-                            bgImageUri = "",
-                            bgMode = LibraryBgMode.IMAGE_ADAPTIVE
-                        )
-                    }
-                    settingsRepo.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
+            }
+            if (scope == ApplyScope.READER || scope == ApplyScope.BOTH) {
+                settingsRepo.updateReaderPageBackground {
+                    it.copy(
+                        wallpaperMode = RflWallpaperMode.DIRECT,
+                        wallpaperPresetId = preset.id,
+                        wallpaperCustomUri = ""
+                    )
                 }
-                WallpaperApplyAction.REMOVE -> Unit
             }
         }
     }
 
-    fun applyCustomWallpaper(uriStr: String, action: WallpaperApplyAction) {
+    fun applyCustomWallpaper(uriStr: String, scope: ApplyScope) {
         viewModelScope.launch {
-            when (action) {
-                WallpaperApplyAction.PAGE_BACKGROUND -> {
-                    settingsRepo.updateLibrarySettings {
-                        it.copy(bgImageUri = uriStr, bgMode = LibraryBgMode.IMAGE_DIRECT)
-                    }
+            if (scope == ApplyScope.LIBRARY || scope == ApplyScope.BOTH) {
+                settingsRepo.updateLibrarySettings {
+                    it.copy(
+                        bgMode = if (it.bgMode == LibraryBgMode.IMAGE_ADAPTIVE ||
+                            it.bgMode == LibraryBgMode.IMAGE_DIRECT
+                        ) it.bgMode else LibraryBgMode.IMAGE_ADAPTIVE,
+                        bgImageUri = uriStr
+                    )
                 }
-                WallpaperApplyAction.APP_THEME, WallpaperApplyAction.BOTH -> {
-                    settingsRepo.updateLibrarySettings {
-                        it.copy(bgImageUri = uriStr, bgMode = LibraryBgMode.IMAGE_ADAPTIVE)
-                    }
-                    settingsRepo.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
+            }
+            if (scope == ApplyScope.READER || scope == ApplyScope.BOTH) {
+                settingsRepo.updateReaderPageBackground {
+                    it.copy(
+                        wallpaperMode = RflWallpaperMode.DIRECT,
+                        wallpaperCustomUri = uriStr,
+                        wallpaperPresetId = ""
+                    )
                 }
-                WallpaperApplyAction.REMOVE -> {
-                    settingsRepo.updateLibrarySettings { s ->
-                        val updated = s.customWallpaperUris - uriStr
-                        val nextActive = if (s.bgImageUri == uriStr) "" else s.bgImageUri
-                        s.copy(customWallpaperUris = updated, bgImageUri = nextActive)
-                    }
-                }
+            }
+        }
+    }
+
+    fun removeCustomWallpaper(uriStr: String) {
+        viewModelScope.launch {
+            settingsRepo.updateLibrarySettings { s ->
+                val updated = s.customWallpaperUris - uriStr
+                val nextActive = if (s.bgImageUri == uriStr) "" else s.bgImageUri
+                s.copy(customWallpaperUris = updated, bgImageUri = nextActive)
+            }
+            settingsRepo.updateReaderPageBackground { bg ->
+                if (bg.wallpaperCustomUri == uriStr) {
+                    bg.copy(wallpaperCustomUri = "", wallpaperMode = RflWallpaperMode.NONE)
+                } else bg
+            }
+        }
+    }
+
+    fun applyTheme(theme: ReaderThemeSettings, scope: ApplyScope) {
+        viewModelScope.launch {
+            if (scope == ApplyScope.LIBRARY || scope == ApplyScope.BOTH) {
+                settingsRepo.updateToolbarSettings { it.withReaderTheme(theme) }
+            }
+            if (scope == ApplyScope.READER || scope == ApplyScope.BOTH) {
+                settingsRepo.updateReaderTheme { theme }
             }
         }
     }

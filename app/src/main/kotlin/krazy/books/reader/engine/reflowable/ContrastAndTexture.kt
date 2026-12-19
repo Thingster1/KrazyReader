@@ -32,6 +32,12 @@ data class ExtractedPaletteColors(
     val textHex: Long
 )
 
+data class AdaptivePaletteSource(
+    val rawSurface: Color,
+    val primaryCandidate: Color,
+    val accentCandidate: Color
+)
+
 enum class WallpaperPreset(
     val id: String,
     val label: String,
@@ -178,7 +184,7 @@ object ContrastAndTexture {
         val effectiveSurface = if (eyeComfort) softenSurfaceForEyeComfort(background) else background
         val minTarget = targetRatio.coerceIn(4.5f, if (eyeComfort) 11.0f else 14.0f).toDouble()
         val maxCap = if (eyeComfort) 11.2 else 21.0
-        val baseFg = preferred ?: if (relativeLuminance(effectiveSurface) > 0.179) Color(0xFF0B57D0) else Color(0xFF90CAF9)
+        val baseFg = preferred ?: if (relativeLuminance(effectiveSurface) > 0.179) Color(0xFF1A1A1A) else Color(0xFFE8E8E8)
 
         val currentRatio = contrastRatio(baseFg, effectiveSurface)
         if (currentRatio >= minTarget && currentRatio <= maxCap) {
@@ -272,18 +278,6 @@ object ContrastAndTexture {
         return String.format(Locale.US, "#%06X", rgb)
     }
 
-    fun accessibleLinkHexCss(
-        bgHex: Long,
-        targetRatio: Float = 4.5f,
-        eyeComfort: Boolean = false
-    ): String {
-        val bg = Color(bgHex)
-        val candidate = if (relativeLuminance(bg) > 0.179) Color(0xFF0B57D0) else Color(0xFF60A5FA)
-        val safe = enforceContrastHsl(candidate, bg, targetRatio, eyeComfort)
-        val rgb = safe.toArgb() and 0xFFFFFF
-        return String.format(Locale.US, "#%06X", rgb)
-    }
-
     fun toCssHex(argb: Long): String {
         val rgb = argb and 0xFFFFFF
         return String.format(Locale.US, "#%06X", rgb)
@@ -324,7 +318,15 @@ object ContrastAndTexture {
         bitmap: Bitmap,
         targetRatio: Float = 7.0f,
         eyeComfort: Boolean = false
-    ): ExtractedPaletteColors {
+    ): ExtractedPaletteColors =
+        deriveAdaptivePalette(extractAdaptivePaletteSource(bitmap), targetRatio, eyeComfort)
+
+    /**
+     * Expensive, contrast-independent part of adaptive extraction: bitmap decode and
+     * palette quantization. Cache this per image and re-derive only the contrast-dependent
+     * colours when the contrast slider or Eye Comfort changes.
+     */
+    fun extractAdaptivePaletteSource(bitmap: Bitmap): AdaptivePaletteSource {
         val palette = Palette.from(bitmap).maximumColorCount(16).generate()
         val avgSurface = sampleAverageSurfaceColor(bitmap)
         val surfaceInt = palette.lightMutedSwatch?.rgb
@@ -332,29 +334,51 @@ object ContrastAndTexture {
             ?: palette.dominantSwatch?.rgb
             ?: avgSurface.toArgb()
         val rawSurface = Color(surfaceInt or 0xFF000000.toInt())
-        val surfaceColor = if (eyeComfort) softenSurfaceForEyeComfort(rawSurface) else rawSurface
 
         val primaryCandidateInt = palette.darkVibrantSwatch?.rgb
             ?: palette.vibrantSwatch?.rgb
             ?: palette.darkMutedSwatch?.rgb
-            ?: 0xFF0B57D0.toInt()
+            ?: palette.mutedSwatch?.rgb
+            ?: palette.lightVibrantSwatch?.rgb
+            ?: palette.dominantSwatch?.rgb
+        val primaryCandidate = primaryCandidateInt
+            ?.let { Color(it or 0xFF000000.toInt()) }
+            ?: avgSurface
+
+        val accentCandidateInt = palette.darkMutedSwatch?.rgb
+            ?: palette.mutedSwatch?.rgb
+            ?: palette.darkVibrantSwatch?.rgb
+            ?: palette.vibrantSwatch?.rgb
+            ?: palette.dominantSwatch?.rgb
+        val accentCandidate = accentCandidateInt
+            ?.let { Color(it or 0xFF000000.toInt()) }
+            ?: avgSurface
+
+        return AdaptivePaletteSource(
+            rawSurface = rawSurface,
+            primaryCandidate = primaryCandidate,
+            accentCandidate = accentCandidate
+        )
+    }
+
+    fun deriveAdaptivePalette(
+        source: AdaptivePaletteSource,
+        targetRatio: Float = 7.0f,
+        eyeComfort: Boolean = false
+    ): ExtractedPaletteColors {
+        val surfaceColor = if (eyeComfort) softenSurfaceForEyeComfort(source.rawSurface) else source.rawSurface
         val safePrimary = enforceContrastHsl(
-            Color(primaryCandidateInt or 0xFF000000.toInt()),
+            source.primaryCandidate,
             surfaceColor,
             targetRatio = targetRatio.coerceAtLeast(4.5f),
             eyeComfort = eyeComfort
         )
-
-        val accentInt = palette.darkMutedSwatch?.rgb
-            ?: palette.mutedSwatch?.rgb
-            ?: 0xFF000000.toInt()
         val safeAccent = enforceContrastHsl(
-            Color(accentInt or 0xFF000000.toInt()),
+            source.accentCandidate,
             surfaceColor,
             targetRatio = 4.5f,
             eyeComfort = eyeComfort
         )
-
         val safeText = enforceContrastHsl(
             safePrimary,
             surfaceColor,
@@ -368,6 +392,21 @@ object ContrastAndTexture {
             accentHex = (safeAccent.toArgb().toLong() and 0xFFFFFFFFL) or 0xFF000000L,
             textHex = (safeText.toArgb().toLong() and 0xFFFFFFFFL) or 0xFF000000L
         )
+    }
+
+    fun resolveAdaptivePaletteSource(
+        context: Context,
+        librarySettings: LibrarySettings
+    ): AdaptivePaletteSource? {
+        if (librarySettings.bgMode != LibraryBgMode.IMAGE_ADAPTIVE &&
+            librarySettings.bgMode != LibraryBgMode.IMAGE_DIRECT
+        ) return null
+        val bmp = resolveWallpaperBitmap(context, librarySettings, maxDimension = 256) ?: return null
+        return try {
+            extractAdaptivePaletteSource(bmp)
+        } finally {
+            bmp.recycle()
+        }
     }
 
     fun extractPrimaryColorHex(bitmap: Bitmap): Long = extractAdaptivePalette(bitmap).primaryHex
@@ -529,7 +568,9 @@ object ContrastAndTexture {
         librarySettings: LibrarySettings,
         toolbarSettings: ToolbarSettings
     ): ExtractedPaletteColors? {
-        if (librarySettings.bgMode != LibraryBgMode.IMAGE_ADAPTIVE) return null
+        if (librarySettings.bgMode != LibraryBgMode.IMAGE_ADAPTIVE &&
+            librarySettings.bgMode != LibraryBgMode.IMAGE_DIRECT
+        ) return null
         val bmp = resolveWallpaperBitmap(context, librarySettings, maxDimension = 256) ?: return null
         return try {
             extractAdaptivePalette(

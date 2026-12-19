@@ -28,7 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -215,16 +215,16 @@ fun KrazyTooltipIconButton(
 
 /**
  * 2:3 wallpaper tile picker displaying the 7 cached built-in wallpapers (dusk default + 6 presets)
- * and any user-imported custom URIs, with corner hamburger menu (bottom-right or bottom-left).
+ * and any user-imported custom URIs.
  */
 @Composable
 fun WallpaperTileGridPicker(
     selectedPresetId: String,
     activeCustomUri: String,
     customWallpaperUris: List<String>,
-    menuOnLeft: Boolean,
-    onApplyPreset: (WallpaperPreset, WallpaperApplyAction) -> Unit,
-    onApplyCustomUri: (String, WallpaperApplyAction) -> Unit,
+    onApplyPreset: (WallpaperPreset) -> Unit,
+    onApplyCustomUri: (String) -> Unit,
+    onRemoveCustomUri: (String) -> Unit,
     onImportWallpaper: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -254,9 +254,7 @@ fun WallpaperTileGridPicker(
                 preset = preset,
                 cachedFile = presetFiles[preset],
                 isSelected = isSelected,
-                menuOnLeft = menuOnLeft,
-                onSelectBoth = { onApplyPreset(preset, WallpaperApplyAction.BOTH) },
-                onMenuAction = { action -> onApplyPreset(preset, action) }
+                onSelect = { onApplyPreset(preset) }
             )
         }
 
@@ -265,9 +263,8 @@ fun WallpaperTileGridPicker(
             CustomWallpaperTile(
                 uriString = uriStr,
                 isSelected = isSelected,
-                menuOnLeft = menuOnLeft,
-                onSelectBoth = { onApplyCustomUri(uriStr, WallpaperApplyAction.BOTH) },
-                onMenuAction = { action -> onApplyCustomUri(uriStr, action) }
+                onSelect = { onApplyCustomUri(uriStr) },
+                onRemove = { onRemoveCustomUri(uriStr) }
             )
         }
 
@@ -312,11 +309,8 @@ private fun WallpaperPresetTile(
     preset: WallpaperPreset,
     cachedFile: File?,
     isSelected: Boolean,
-    menuOnLeft: Boolean,
-    onSelectBoth: () -> Unit,
-    onMenuAction: (WallpaperApplyAction) -> Unit
+    onSelect: () -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
     var tileBmp by remember(cachedFile?.absolutePath) { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(cachedFile?.absolutePath) {
@@ -341,7 +335,7 @@ private fun WallpaperPresetTile(
             .width(76.dp)
             .aspectRatio(2f / 3f)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onSelectBoth)
+            .clickable(onClick = onSelect)
             .testTag("wallpaper_tile_${preset.id}")
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -388,41 +382,6 @@ private fun WallpaperPresetTile(
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                 )
             }
-
-            Box(
-                modifier = Modifier
-                    .align(if (menuOnLeft) Alignment.BottomStart else Alignment.BottomEnd)
-                    .padding(2.dp)
-            ) {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Menu,
-                        contentDescription = "Wallpaper options for ${preset.label}",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Page background") },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.PAGE_BACKGROUND) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("App theme from this") },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.APP_THEME) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Both") },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.BOTH) }
-                    )
-                }
-            }
         }
     }
 }
@@ -431,12 +390,9 @@ private fun WallpaperPresetTile(
 private fun CustomWallpaperTile(
     uriString: String,
     isSelected: Boolean,
-    menuOnLeft: Boolean,
-    onSelectBoth: () -> Unit,
-    onMenuAction: (WallpaperApplyAction) -> Unit
+    onSelect: () -> Unit,
+    onRemove: () -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
-
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = Color.Transparent,
@@ -448,7 +404,7 @@ private fun CustomWallpaperTile(
             .width(76.dp)
             .aspectRatio(2f / 3f)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onSelectBoth)
+            .clickable(onClick = onSelect)
             .testTag("wallpaper_tile_custom_${uriString.hashCode()}")
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -469,43 +425,19 @@ private fun CustomWallpaperTile(
                         .size(16.dp)
                 )
             }
-            Box(
+            IconButton(
+                onClick = onRemove,
                 modifier = Modifier
-                    .align(if (menuOnLeft) Alignment.BottomStart else Alignment.BottomEnd)
+                    .align(Alignment.BottomEnd)
                     .padding(2.dp)
+                    .size(30.dp)
             ) {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Menu,
-                        contentDescription = "Custom wallpaper options",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Page background") },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.PAGE_BACKGROUND) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("App theme from this") },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.APP_THEME) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Both") },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.BOTH) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Remove", color = MaterialTheme.colorScheme.error) },
-                        onClick = { menuExpanded = false; onMenuAction(WallpaperApplyAction.REMOVE) }
-                    )
-                }
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "Remove custom wallpaper",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }

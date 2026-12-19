@@ -74,8 +74,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.asAndroidColorFilter
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -93,7 +95,6 @@ import krazy.books.reader.model.ComicColorMode
 import krazy.books.reader.model.ComicLayoutMode
 import krazy.books.reader.model.ComicSettings
 import krazy.books.reader.model.DjvuSettings
-import krazy.books.reader.model.LibrarySettings
 import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.PageTurnAnimation
 import krazy.books.reader.model.PdfSettings
@@ -101,6 +102,9 @@ import krazy.books.reader.model.RflBackgroundType
 import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.RflSettings
 import krazy.books.reader.model.RflWallpaperMode
+import krazy.books.reader.model.ReaderPageBackgroundSettings
+import krazy.books.reader.model.ReaderThemeSettings
+import krazy.books.reader.model.ToolbarAppearanceMode
 import krazy.books.reader.model.SecuritySettings
 import krazy.books.reader.model.SvgSettings
 import krazy.books.reader.model.ToolbarSettings
@@ -109,6 +113,8 @@ import krazy.books.reader.services.audio.AudioPlayerController
 import krazy.books.reader.services.sync.BrowserBridge
 import krazy.books.reader.ui.components.CoverImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -247,16 +253,11 @@ fun ComicViewerSurface(
     }
 
     val animProgress = remember { Animatable(1f) }
-    LaunchedEffect(turnEpoch) {
-        if (turnEpoch > 0 &&
-            animationSettings.pageTurnAnimation != PageTurnAnimation.NONE &&
-            animationSettings.pageTurnAnimation != PageTurnAnimation.CURL
-        ) {
-            animProgress.snapTo(0f)
-            animProgress.animateTo(1f, tween(animationSettings.durationMs.coerceIn(150, 600)))
-        } else {
-            animProgress.snapTo(1f)
-        }
+    val effectiveAnim = animationSettings.pageTurnAnimation
+    val effectiveDuration = effectiveTurnDurationMs(animationSettings.durationMs)
+    var loadedComicKey by remember(host) { mutableStateOf<ComicPageLoadKey?>(null) }
+    LaunchedEffect(effectiveAnim) {
+        if (effectiveAnim == PageTurnAnimation.NONE) host.clearCurlSnapshot()
     }
 
     BoxWithConstraints(
@@ -307,6 +308,35 @@ fun ComicViewerSurface(
     ) {
         val targetW = constraints.maxWidth.coerceAtLeast(720)
         val targetH = constraints.maxHeight.coerceAtLeast(1080)
+        val idx = locator.pageIndex
+        val requestedLoadKey = if (comicSettings.layoutMode != ComicLayoutMode.SCROLL) {
+            ComicPageLoadKey(
+                index = idx,
+                layoutMode = comicSettings.layoutMode,
+                skipCover = comicSettings.skipCoverInTwoPage,
+                targetW = targetW,
+                targetH = targetH
+            )
+        } else null
+        val contentReady = requestedLoadKey == null || loadedComicKey == requestedLoadKey
+        val snapshotOverlayActive =
+            (effectiveAnim == PageTurnAnimation.SLIDE || effectiveAnim == PageTurnAnimation.FADE) &&
+                curlBitmap != null
+
+        LaunchedEffect(turnEpoch, effectiveAnim, contentReady) {
+            val shouldAnimate = turnEpoch > 0 &&
+                host.lastTurnDirection != 0 &&
+                effectiveAnim != PageTurnAnimation.NONE &&
+                effectiveAnim != PageTurnAnimation.CURL
+            if (shouldAnimate) {
+                animProgress.snapTo(0f)
+                if (contentReady) {
+                    animProgress.animateTo(1f, tween(effectiveDuration))
+                }
+            } else {
+                animProgress.snapTo(1f)
+            }
+        }
 
         if (comicSettings.layoutMode == ComicLayoutMode.SCROLL) {
             if (comicSettings.direction == PageDirection.VERTICAL) {
@@ -314,8 +344,8 @@ fun ComicViewerSurface(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
-                    items(totalPages) { idx ->
-                        ComicBitmapPage(host, idx, targetW, targetH, colorFilter, Modifier.fillMaxWidth())
+                    items(totalPages) { pageIndex ->
+                        ComicBitmapPage(host, pageIndex, targetW, targetH, colorFilter, Modifier.fillMaxWidth())
                     }
                 }
             } else {
@@ -323,28 +353,39 @@ fun ComicViewerSurface(
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
-                    items(totalPages) { idx ->
-                        ComicBitmapPage(host, idx, targetW, targetH, colorFilter, Modifier.fillParentMaxHeight())
+                    items(totalPages) { pageIndex ->
+                        ComicBitmapPage(host, pageIndex, targetW, targetH, colorFilter, Modifier.fillParentMaxHeight())
                     }
                 }
             }
         } else {
-            val idx = locator.pageIndex
-            var leftBmp by remember(idx) { mutableStateOf<Bitmap?>(null) }
-            var rightBmp by remember(idx, comicSettings.layoutMode) { mutableStateOf<Bitmap?>(null) }
+            var leftBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
+            var rightBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
 
-            DisposableEffect(host) {
-                host.snapshotRequester = { leftBmp?.copy(Bitmap.Config.ARGB_8888, false) }
+            val surfaceBg = (if (comicSettings.tintWithTheme) themeSurface else Color.Black).toArgb()
+            val snapW = constraints.maxWidth
+            val snapH = constraints.maxHeight
+            DisposableEffect(host, colorFilter, surfaceBg, snapW, snapH) {
+                host.snapshotRequester = {
+                    composeFitSnapshot(snapW, snapH, surfaceBg, leftBmp, rightBmp, colorFilter?.asAndroidColorFilter())
+                }
                 onDispose { host.snapshotRequester = null }
             }
 
-            LaunchedEffect(idx, comicSettings.layoutMode, comicSettings.skipCoverInTwoPage) {
-                leftBmp = host.loadPage(idx, targetW, targetH)
-                val showTwo = comicSettings.layoutMode == ComicLayoutMode.TWO_PAGE &&
-                    !(comicSettings.skipCoverInTwoPage && idx == 0) &&
-                    leftBmp?.let { host.reader?.isSpreadAspectRatio(it) == false } == true &&
-                    idx + 1 < totalPages
-                rightBmp = if (showTwo) host.loadPage(idx + 1, targetW / 2, targetH) else null
+            LaunchedEffect(requestedLoadKey) {
+                val key = requestedLoadKey ?: return@LaunchedEffect
+                val newLeft = host.loadPage(key.index, key.targetW, key.targetH)
+                val showTwo = key.layoutMode == ComicLayoutMode.TWO_PAGE &&
+                    !(key.skipCover && key.index == 0) &&
+                    newLeft?.let { host.reader?.isSpreadAspectRatio(it) == false } == true &&
+                    key.index + 1 < totalPages
+                val newRight = if (showTwo) {
+                    host.loadPage(key.index + 1, key.targetW / 2, key.targetH)
+                } else null
+                if (!isActive) return@LaunchedEffect
+                leftBmp = newLeft
+                rightBmp = newRight
+                loadedComicKey = key
             }
 
             val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
@@ -355,17 +396,20 @@ fun ComicViewerSurface(
                     .graphicsLayer {
                         scaleX = scale
                         scaleY = scale
-                        translationX = offset.x + if (animationSettings.pageTurnAnimation == PageTurnAnimation.SLIDE) {
-                            turnDir * (1f - p) * size.width * 0.35f
-                        } else 0f
+                        translationX = offset.x
                         translationY = offset.y
-                        alpha = if (animationSettings.pageTurnAnimation == PageTurnAnimation.FADE) 0.25f + 0.75f * p else 1f
+                        if (!snapshotOverlayActive) {
+                            translationX += if (effectiveAnim == PageTurnAnimation.SLIDE) {
+                                turnDir * (1f - p) * size.width * 0.35f
+                            } else 0f
+                            alpha = if (effectiveAnim == PageTurnAnimation.FADE) 0.25f + 0.75f * p else 1f
+                        }
                     },
                 horizontalArrangement = Arrangement.spacedBy(0.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val bmp1 = leftBmp
-                if (bmp1 == null) {
+                if (bmp1 == null || bmp1.isRecycled) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
                     }
@@ -379,7 +423,7 @@ fun ComicViewerSurface(
                             .weight(1f)
                             .fillMaxHeight()
                     )
-                    rightBmp?.let { bmp2 ->
+                    rightBmp?.takeIf { !it.isRecycled }?.let { bmp2 ->
                         Image(
                             bitmap = bmp2.asImageBitmap(),
                             contentDescription = "Comic page ${idx + 2}",
@@ -394,15 +438,33 @@ fun ComicViewerSurface(
             }
         }
 
-        if (animationSettings.pageTurnAnimation == PageTurnAnimation.CURL && curlBitmap != null) {
+        val snapshot = curlBitmap
+        if (snapshotOverlayActive && snapshot != null && !snapshot.isRecycled) {
+            PageTurnSnapshotOverlay(
+                bitmap = snapshot,
+                turnEpoch = turnEpoch,
+                turnDirection = host.lastTurnDirection,
+                animation = effectiveAnim,
+                durationMs = animationSettings.durationMs,
+                verticalSlide = comicSettings.direction == PageDirection.VERTICAL,
+                startAnimation = contentReady,
+                onAnimationFinished = { finished -> host.clearCurlSnapshot(finished) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        val activeCurl = curlBitmap
+        if (effectiveAnim == PageTurnAnimation.CURL) {
             PageTurnWrinkleGLView(
-                bitmap = curlBitmap,
+                bitmap = activeCurl?.takeIf { !it.isRecycled },
                 turnDirection = host.lastTurnDirection,
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,
                 durationMs = animationSettings.durationMs,
                 tintColor = if (comicSettings.tintWithTheme) themeSurface else Color.White,
-                onAnimationFinished = { host.clearCurlSnapshot() },
+                onAnimationFinished = { finished -> host.clearCurlSnapshot(finished) },
+                turnEpoch = turnEpoch,
+                startAnimation = contentReady,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -438,6 +500,32 @@ private fun ComicBitmapPage(
     }
 }
 
+private data class ComicPageLoadKey(
+    val index: Int,
+    val layoutMode: ComicLayoutMode,
+    val skipCover: Boolean,
+    val targetW: Int,
+    val targetH: Int
+)
+
+private data class FxlPageLoadKey(
+    val index: Int,
+    val twoPage: Boolean,
+    val skipCover: Boolean,
+    val highRes: Boolean,
+    val invertNight: Boolean,
+    val targetWidth: Int
+)
+
+/** Per-surface bookkeeping for which LoadedChapterPage version the WebView is showing. */
+private class ChapterLoadState {
+    @Volatile
+    var page: LoadedChapterPage? = null
+
+    @Volatile
+    var appliedVersion: Int = -1
+}
+
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun ReflowableViewerSurface(
@@ -448,7 +536,8 @@ fun ReflowableViewerSurface(
     tapToTurnPages: Boolean,
     swipeToTurnPages: Boolean,
     toolbarSettings: ToolbarSettings = ToolbarSettings(),
-    librarySettings: LibrarySettings = LibrarySettings(),
+    readerTheme: ReaderThemeSettings = ReaderThemeSettings(),
+    pageBackground: ReaderPageBackgroundSettings = ReaderPageBackgroundSettings(),
     onTapLeft: () -> Unit,
     onTapCenter: () -> Unit,
     onTapRight: () -> Unit,
@@ -456,38 +545,39 @@ fun ReflowableViewerSurface(
     onSelectionRectChanged: (android.graphics.RectF?) -> Unit = {},
     onExternalLink: (String) -> Unit
 ) {
-    val html by host.currentHtml.collectAsState()
+    val chapterPage by host.chapterPage.collectAsState()
     val meta by host.metadataFlow.collectAsState()
     val turnEpoch by host.turnEpoch.collectAsState()
     val curlBitmap by host.curlSnapshot.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val density = LocalDensity.current
+    val loadState = remember(host) { ChapterLoadState() }
+    var contentReadyVersion by remember(host) { mutableStateOf(-1) }
 
-    val primaryBg = rflSettings.primaryBgColorHex()
     val surfaceColor = MaterialTheme.colorScheme.surface
+    val primaryBg = when (readerTheme.appearanceMode) {
+        ToolbarAppearanceMode.CUSTOM_PALETTE,
+        ToolbarAppearanceMode.SYNC_VIEWER_BG -> surfaceColor.toArgb().toLong() and 0xFFFFFFFFL
+        else -> pageBackground.primaryBgColorHex()
+    }
     var wallpaperBmp by remember { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(
-        rflSettings.backgroundType,
-        primaryBg,
-        rflSettings.wallpaperMode,
-        rflSettings.wallpaperPresetId,
-        rflSettings.wallpaperCustomUri
-    ) {
+
+    LaunchedEffect(pageBackground) {
         wallpaperBmp = withContext(Dispatchers.IO) {
             when {
-                rflSettings.wallpaperMode != RflWallpaperMode.NONE -> {
+                pageBackground.wallpaperMode != RflWallpaperMode.NONE -> {
                     ContrastAndTexture.resolveWallpaperBitmap(
                         context = context,
-                        presetId = rflSettings.wallpaperPresetId,
-                        customUri = rflSettings.wallpaperCustomUri,
+                        presetId = pageBackground.wallpaperPresetId,
+                        customUri = pageBackground.wallpaperCustomUri,
                         maxDimension = 720
                     )
                 }
-                rflSettings.backgroundType != RflBackgroundType.SOLID &&
-                    rflSettings.backgroundType != RflBackgroundType.IMAGE -> {
-                    ContrastAndTexture.generateProceduralTexture(rflSettings.backgroundType, primaryBg)
+                pageBackground.backgroundType != RflBackgroundType.SOLID &&
+                    pageBackground.backgroundType != RflBackgroundType.IMAGE -> {
+                    ContrastAndTexture.generateProceduralTexture(pageBackground.backgroundType, primaryBg)
                 }
                 else -> null
             }
@@ -504,16 +594,28 @@ fun ReflowableViewerSurface(
     }
 
     val locator by host.locatorFlow.collectAsState()
+
+    // The host's open() already loaded the chapter with the current settings, so the very first
+    // run of this effect must not load it again (that was the double load). Later settings
+    // changes reload the chapter at the current position.
+    var skipInitialReload by remember(host) { mutableStateOf(true) }
     LaunchedEffect(
         rflSettings,
-        securitySettings.allowBookJs,
-        toolbarSettings.contrastRatio,
-        toolbarSettings.eyeComfortMode
+        securitySettings.allowBookJs
     ) {
-        host.loadChapter(locator.chapterIndex, locator.scrollOffsetRatio)
+        if (skipInitialReload) {
+            skipInitialReload = false
+            return@LaunchedEffect
+        }
+        val current = host.locatorFlow.value
+        host.loadChapter(current.chapterIndex, current.scrollOffsetRatio)
     }
 
-    DisposableEffect(host) {
+    LaunchedEffect(readerTheme, pageBackground) {
+        host.pushThemeToWebView()
+    }
+
+    DisposableEffect(host, primaryBg, wallpaperBmp, pageBackground.wallpaperMode) {
         host.snapshotRequester = {
             val wv = host.webViewRef
             if (wv != null && wv.width > 0 && wv.height > 0) {
@@ -521,6 +623,15 @@ fun ReflowableViewerSurface(
                     val bmp = Bitmap.createBitmap(wv.width, wv.height, Bitmap.Config.ARGB_8888)
                     val canvas = Canvas(bmp)
                     canvas.drawColor((primaryBg or 0xFF000000L).toInt())
+                    wallpaperBmp?.takeIf { !it.isRecycled }?.let { wp ->
+                        val wpPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                        wpPaint.alpha = if (pageBackground.wallpaperMode == RflWallpaperMode.ADAPTIVE) 56 else 255
+                        canvas.drawBitmap(
+                            wp, null,
+                            android.graphics.RectF(0f, 0f, wv.width.toFloat(), wv.height.toFloat()),
+                            wpPaint
+                        )
+                    }
                     wv.draw(canvas)
                     bmp
                 }.getOrNull()
@@ -530,14 +641,28 @@ fun ReflowableViewerSurface(
     }
 
     val effectiveAnim = animationSettings.pageTurnAnimation
+    val effectiveDuration = effectiveTurnDurationMs(animationSettings.durationMs)
+    val contentReady = contentReadyVersion == chapterPage.version
+    val snapshotOverlayActive =
+        (effectiveAnim == PageTurnAnimation.SLIDE || effectiveAnim == PageTurnAnimation.FADE) &&
+            curlBitmap != null
     val animProgress = remember { Animatable(1f) }
-    LaunchedEffect(turnEpoch, locator.chapterIndex) {
-        if (turnEpoch > 0 && effectiveAnim != PageTurnAnimation.NONE && effectiveAnim != PageTurnAnimation.CURL) {
+    LaunchedEffect(turnEpoch, effectiveAnim, contentReady) {
+        val shouldAnimate = turnEpoch > 0 &&
+            host.lastTurnDirection != 0 &&
+            effectiveAnim != PageTurnAnimation.NONE &&
+            effectiveAnim != PageTurnAnimation.CURL
+        if (shouldAnimate) {
             animProgress.snapTo(0f)
-            animProgress.animateTo(1f, animationSpec = tween(durationMillis = animationSettings.durationMs.coerceIn(150, 600)))
+            if (contentReady) {
+                animProgress.animateTo(1f, animationSpec = tween(durationMillis = effectiveDuration))
+            }
         } else {
             animProgress.snapTo(1f)
         }
+    }
+    LaunchedEffect(effectiveAnim) {
+        if (effectiveAnim == PageTurnAnimation.NONE) host.clearCurlSnapshot()
     }
 
     var isSelectionModeActive by remember { mutableStateOf(false) }
@@ -567,7 +692,7 @@ fun ReflowableViewerSurface(
                 bitmap = bgBmp.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.FillBounds,
-                alpha = if (rflSettings.wallpaperMode == RflWallpaperMode.ADAPTIVE) 0.22f else 1f,
+                alpha = if (pageBackground.wallpaperMode == RflWallpaperMode.ADAPTIVE) 0.22f else 1f,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -583,16 +708,18 @@ fun ReflowableViewerSurface(
         val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
         val p = animProgress.value
         val animatedModifier = frameModifier.graphicsLayer {
-            when (effectiveAnim) {
-                PageTurnAnimation.NONE, PageTurnAnimation.CURL -> Unit
-                PageTurnAnimation.FADE -> alpha = 0.25f + 0.75f * p
-                PageTurnAnimation.SLIDE -> {
-                    if (rflSettings.displayMode == RflDisplayMode.PAGE || rflSettings.direction == PageDirection.HORIZONTAL) {
-                        translationX = turnDir * (1f - p) * size.width * 0.35f
-                    } else {
-                        translationY = turnDir * (1f - p) * size.height * 0.25f
+            if (!snapshotOverlayActive) {
+                when (effectiveAnim) {
+                    PageTurnAnimation.NONE, PageTurnAnimation.CURL -> Unit
+                    PageTurnAnimation.FADE -> alpha = 0.25f + 0.75f * p
+                    PageTurnAnimation.SLIDE -> {
+                        if (rflSettings.displayMode == RflDisplayMode.PAGE || rflSettings.direction == PageDirection.HORIZONTAL) {
+                            translationX = turnDir * (1f - p) * size.width * 0.35f
+                        } else {
+                            translationY = turnDir * (1f - p) * size.height * 0.25f
+                        }
+                        alpha = 0.55f + 0.45f * p
                     }
-                    alpha = 0.55f + 0.45f * p
                 }
             }
         }
@@ -609,6 +736,17 @@ fun ReflowableViewerSurface(
                         settings.useWideViewPort = meta.isFixedLayoutRfxl
                         settings.loadWithOverviewMode = meta.isFixedLayoutRfxl
                         isLongClickable = true
+
+                        // If the WebView is resized after the page was laid out (first layout pass,
+                        // toolbar/inset changes), the columns were built for the wrong height.
+                        // Re-measure so a chapter can never stay stuck at a bogus size.
+                        addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                            val sizeChanged = (right - left) != (oldRight - oldLeft) ||
+                                (bottom - top) != (oldBottom - oldTop)
+                            if (sizeChanged && right - left > 0 && bottom - top > 0) {
+                                evaluateJavascript("if(window.krazyMeasure){window.krazyMeasure();}", null)
+                            }
+                        }
 
                         val jsBridge = WebViewJsInterface(
                             onSelection = { txt ->
@@ -631,7 +769,8 @@ fun ReflowableViewerSurface(
                             },
                             onSelectionBounds = { rect ->
                                 onSelectionRectChanged(rect)
-                            }
+                            },
+                            onThemeRequestCallback = { host.pushThemeToWebView() }
                         )
                         addJavascriptInterface(jsBridge, WebViewJsInterface.BRIDGE_NAME)
 
@@ -715,18 +854,25 @@ fun ReflowableViewerSurface(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                val atEnd = host.pendingStartAtEnd
-                                val prog = host.pendingProgress
-                                val anchor = host.pendingAnchorId
+                                // The start position belongs to the page that was loaded, not to
+                                // shared mutable host state, so a second load can never steal it.
+                                val page = loadState.page ?: return
+                                if (loadState.appliedVersion == page.version) return
+                                loadState.appliedVersion = page.version
+
+                                val atEnd = page.startAtEnd
+                                val prog = page.progress
+                                val anchor = page.anchorId
                                 host.pendingStartAtEnd = false
                                 host.pendingProgress = 0f
                                 host.pendingAnchorId = null
+
                                 val js = buildString {
                                     append("if(window.krazyMeasure){window.krazyMeasure();}")
                                     if (atEnd) {
                                         append("if(window.krazyGoLastSubPage){window.krazyGoLastSubPage();}")
                                     } else if (!anchor.isNullOrBlank()) {
-                                        val safeAnchor = anchor.replace("'", "\\'")
+                                        val safeAnchor = anchor.replace("\\", "\\\\").replace("'", "\\'")
                                         append("if(!window.krazyScrollToAnchor || !window.krazyScrollToAnchor('$safeAnchor')){")
                                         if (prog > 0f) append("if(window.krazyGoToProgress){window.krazyGoToProgress($prog);}")
                                         append("}")
@@ -734,7 +880,14 @@ fun ReflowableViewerSurface(
                                         append("if(window.krazyGoToProgress){window.krazyGoToProgress($prog);}")
                                     }
                                 }
-                                view?.evaluateJavascript(js, null)
+                                val targetView = view
+                                if (targetView == null) {
+                                    contentReadyVersion = page.version
+                                } else {
+                                    targetView.evaluateJavascript(js) {
+                                        contentReadyVersion = page.version
+                                    }
+                                }
                             }
 
                             override fun shouldOverrideUrlLoading(
@@ -757,14 +910,14 @@ fun ReflowableViewerSurface(
                 onRelease = { wv -> host.detachWebView(wv) },
                 update = { wv ->
                     wv.settings.javaScriptEnabled = true
-                    val tagKey = "${locator.chapterIndex}:${html.hashCode()}:${html.length}"
-                    if (html.isNotBlank() && wv.tag != tagKey) {
-                        wv.tag = tagKey
-                        val baseUrl = host.engine?.assetBaseForChapter(locator.chapterIndex)
-                            ?: "https://appassets.androidplatform.net/book/"
+                    val page = chapterPage
+                    // Each published version is loaded exactly once, with its own base URL.
+                    if (page.html.isNotBlank() && loadState.page?.version != page.version) {
+                        loadState.page = page
+                        val baseUrl = page.baseUrl.ifBlank { "https://appassets.androidplatform.net/book/" }
                         wv.loadDataWithBaseURL(
                             baseUrl,
-                            html,
+                            page.html,
                             "text/html",
                             "UTF-8",
                             null
@@ -775,15 +928,36 @@ fun ReflowableViewerSurface(
             )
         }
 
-        if (effectiveAnim == PageTurnAnimation.CURL && curlBitmap != null) {
+        if (snapshotOverlayActive) {
+            val snapshot = curlBitmap
+            if (snapshot != null && !snapshot.isRecycled) {
+                PageTurnSnapshotOverlay(
+                    bitmap = snapshot,
+                    turnEpoch = turnEpoch,
+                    turnDirection = host.lastTurnDirection,
+                    animation = effectiveAnim,
+                    durationMs = animationSettings.durationMs,
+                    verticalSlide = rflSettings.displayMode != RflDisplayMode.PAGE &&
+                        rflSettings.direction != PageDirection.HORIZONTAL,
+                    startAnimation = contentReady,
+                    onAnimationFinished = { finished -> host.clearCurlSnapshot(finished) },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        val activeCurl = curlBitmap
+        if (effectiveAnim == PageTurnAnimation.CURL) {
             PageTurnWrinkleGLView(
-                bitmap = curlBitmap,
+                bitmap = activeCurl?.takeIf { !it.isRecycled },
                 turnDirection = host.lastTurnDirection,
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,
                 durationMs = animationSettings.durationMs,
-                tintColor = if (rflSettings.wallpaperMode == RflWallpaperMode.ADAPTIVE) surfaceColor else Color.White,
-                onAnimationFinished = { host.clearCurlSnapshot() },
+                tintColor = if (pageBackground.wallpaperMode == RflWallpaperMode.ADAPTIVE) surfaceColor else Color.White,
+                onAnimationFinished = { finished -> host.clearCurlSnapshot(finished) },
+                turnEpoch = turnEpoch,
+                startAnimation = contentReady,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -866,28 +1040,22 @@ fun FxlViewerSurface(
     }
 
     val animProgress = remember { Animatable(1f) }
-    LaunchedEffect(turnEpoch) {
-        if (turnEpoch > 0 &&
-            animationSettings.pageTurnAnimation != PageTurnAnimation.NONE &&
-            animationSettings.pageTurnAnimation != PageTurnAnimation.CURL
-        ) {
-            animProgress.snapTo(0f)
-            animProgress.animateTo(1f, tween(animationSettings.durationMs.coerceIn(150, 600)))
-        } else {
-            animProgress.snapTo(1f)
-        }
+    val effectiveAnim = animationSettings.pageTurnAnimation
+    val effectiveDuration = effectiveTurnDurationMs(animationSettings.durationMs)
+    var loadedFxlKey by remember(host) { mutableStateOf<FxlPageLoadKey?>(null) }
+    LaunchedEffect(effectiveAnim) {
+        if (effectiveAnim == PageTurnAnimation.NONE) host.clearCurlSnapshot()
     }
 
+    val surfaceBg = when {
+        invertNight -> Color(0xFF0B0F17)
+        tintWithTheme -> themeSurface
+        else -> Color(0xFF1E293B)
+    }
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                when {
-                    invertNight -> Color(0xFF0B0F17)
-                    tintWithTheme -> themeSurface
-                    else -> Color(0xFF1E293B)
-                }
-            )
+            .background(surfaceBg)
             .pointerInput(tapToTurnPages, tapFrac, zoomLock) {
                 detectTapGestures { tap ->
                     val xRatio = tap.x / size.width
@@ -930,20 +1098,70 @@ fun FxlViewerSurface(
     ) {
         val targetW = constraints.maxWidth.coerceAtLeast(720)
         val idx = locator.pageIndex
-        var leftBmp by remember(idx, highRes, invertNight) { mutableStateOf<Bitmap?>(null) }
-        var rightBmp by remember(idx, twoPage, highRes, invertNight) { mutableStateOf<Bitmap?>(null) }
+        val requestedLoadKey = FxlPageLoadKey(
+            index = idx,
+            twoPage = twoPage,
+            skipCover = skipCover,
+            highRes = highRes,
+            invertNight = invertNight,
+            targetWidth = targetW
+        )
+        val contentReady = loadedFxlKey == requestedLoadKey
+        val snapshotOverlayActive =
+            (effectiveAnim == PageTurnAnimation.SLIDE || effectiveAnim == PageTurnAnimation.FADE) &&
+                curlBitmap != null
 
-        DisposableEffect(host) {
-            host.snapshotRequester = { leftBmp?.copy(Bitmap.Config.ARGB_8888, false) }
+        LaunchedEffect(turnEpoch, effectiveAnim, contentReady) {
+            val shouldAnimate = turnEpoch > 0 &&
+                host.lastTurnDirection != 0 &&
+                effectiveAnim != PageTurnAnimation.NONE &&
+                effectiveAnim != PageTurnAnimation.CURL
+            if (shouldAnimate) {
+                animProgress.snapTo(0f)
+                if (contentReady) {
+                    animProgress.animateTo(1f, tween(effectiveDuration))
+                }
+            } else {
+                animProgress.snapTo(1f)
+            }
+        }
+
+        var leftBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
+        var rightBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
+
+        val snapW = constraints.maxWidth
+        val snapH = constraints.maxHeight
+        DisposableEffect(host, pageColorFilter, surfaceBg, snapW, snapH) {
+            host.snapshotRequester = {
+                composeFitSnapshot(snapW, snapH, surfaceBg.toArgb(), leftBmp, rightBmp, pageColorFilter?.asAndroidColorFilter())
+            }
             onDispose { host.snapshotRequester = null }
         }
 
-        LaunchedEffect(idx, twoPage, skipCover, highRes, invertNight) {
-            leftBmp = host.engine?.renderPage(idx, if (twoPage) targetW / 2 else targetW, highRes, invertNight)
-            val showSecond = twoPage && !(skipCover && idx == 0) && idx + 1 < totalPages
-            rightBmp = if (showSecond) {
-                host.engine?.renderPage(idx + 1, targetW / 2, highRes, invertNight)
+        LaunchedEffect(requestedLoadKey) {
+            val key = requestedLoadKey
+            val pageWidth = if (key.twoPage) key.targetWidth / 2 else key.targetWidth
+            val newLeft = host.engine?.renderPage(
+                key.index,
+                pageWidth,
+                key.highRes,
+                key.invertNight
+            )
+            val showSecond = key.twoPage &&
+                !(key.skipCover && key.index == 0) &&
+                key.index + 1 < totalPages
+            val newRight = if (showSecond) {
+                host.engine?.renderPage(
+                    key.index + 1,
+                    key.targetWidth / 2,
+                    key.highRes,
+                    key.invertNight
+                )
             } else null
+            if (!isActive) return@LaunchedEffect
+            leftBmp = newLeft
+            rightBmp = newRight
+            loadedFxlKey = key
         }
 
         val turnDir = host.lastTurnDirection.let { if (it == 0) 1 else it }
@@ -954,17 +1172,20 @@ fun FxlViewerSurface(
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
-                    translationX = offset.x + if (animationSettings.pageTurnAnimation == PageTurnAnimation.SLIDE) {
-                        turnDir * (1f - p) * size.width * 0.35f
-                    } else 0f
+                    translationX = offset.x
                     translationY = offset.y
-                    alpha = if (animationSettings.pageTurnAnimation == PageTurnAnimation.FADE) 0.25f + 0.75f * p else 1f
+                    if (!snapshotOverlayActive) {
+                        translationX += if (effectiveAnim == PageTurnAnimation.SLIDE) {
+                            turnDir * (1f - p) * size.width * 0.35f
+                        } else 0f
+                        alpha = if (effectiveAnim == PageTurnAnimation.FADE) 0.25f + 0.75f * p else 1f
+                    }
                 },
             horizontalArrangement = Arrangement.spacedBy(0.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val bmp1 = leftBmp
-            if (bmp1 == null) {
+            if (bmp1 == null || bmp1.isRecycled) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
@@ -978,7 +1199,7 @@ fun FxlViewerSurface(
                         .weight(1f)
                         .fillMaxHeight()
                 )
-                rightBmp?.let { bmp2 ->
+                rightBmp?.takeIf { !it.isRecycled }?.let { bmp2 ->
                     Image(
                         bitmap = bmp2.asImageBitmap(),
                         contentDescription = "Page ${idx + 2}",
@@ -992,19 +1213,98 @@ fun FxlViewerSurface(
             }
         }
 
-        if (animationSettings.pageTurnAnimation == PageTurnAnimation.CURL && curlBitmap != null) {
+        val snapshot = curlBitmap
+        if (snapshotOverlayActive && snapshot != null && !snapshot.isRecycled) {
+            PageTurnSnapshotOverlay(
+                bitmap = snapshot,
+                turnEpoch = turnEpoch,
+                turnDirection = host.lastTurnDirection,
+                animation = effectiveAnim,
+                durationMs = animationSettings.durationMs,
+                verticalSlide = direction != PageDirection.HORIZONTAL,
+                startAnimation = contentReady,
+                onAnimationFinished = { finished -> host.clearCurlSnapshot(finished) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        val activeCurl = curlBitmap
+        if (effectiveAnim == PageTurnAnimation.CURL) {
             PageTurnWrinkleGLView(
-                bitmap = curlBitmap,
+                bitmap = activeCurl?.takeIf { !it.isRecycled },
                 turnDirection = host.lastTurnDirection,
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,
                 durationMs = animationSettings.durationMs,
                 tintColor = if (tintWithTheme) themeSurface else Color.White,
-                onAnimationFinished = { host.clearCurlSnapshot() },
+                onAnimationFinished = { finished -> host.clearCurlSnapshot(finished) },
+                turnEpoch = turnEpoch,
+                startAnimation = contentReady,
                 modifier = Modifier.fillMaxSize()
             )
         }
     }
+}
+
+@Composable
+private fun PageTurnSnapshotOverlay(
+    bitmap: Bitmap,
+    turnEpoch: Int,
+    turnDirection: Int,
+    animation: PageTurnAnimation,
+    durationMs: Int,
+    verticalSlide: Boolean,
+    startAnimation: Boolean,
+    onAnimationFinished: (Bitmap) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (bitmap.isRecycled) return
+    val effectiveDuration = effectiveTurnDurationMs(durationMs)
+    var finished by remember(bitmap, turnEpoch, animation, effectiveDuration) { mutableStateOf(false) }
+    val progress = remember(bitmap, turnEpoch, animation, effectiveDuration) { Animatable(0f) }
+
+    LaunchedEffect(bitmap, turnEpoch, animation, effectiveDuration, startAnimation) {
+        progress.snapTo(0f)
+        if (!startAnimation) return@LaunchedEffect
+        progress.animateTo(1f, tween(effectiveDuration))
+        if (!finished) {
+            finished = true
+            onAnimationFinished(bitmap)
+        }
+    }
+    LaunchedEffect(bitmap, turnEpoch, animation, effectiveDuration, startAnimation) {
+        if (startAnimation) {
+            delay(effectiveDuration + 250L)
+            if (!finished) {
+                finished = true
+                onAnimationFinished(bitmap)
+            }
+        }
+    }
+
+    val p = progress.value
+    val dir = if (turnDirection < 0) -1 else 1
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = null,
+        contentScale = ContentScale.FillBounds,
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                when (animation) {
+                    PageTurnAnimation.SLIDE -> {
+                        alpha = 1f - p
+                        if (verticalSlide) {
+                            translationY = -dir * p * size.height * 0.25f
+                        } else {
+                            translationX = -dir * p * size.width * 0.35f
+                        }
+                    }
+                    PageTurnAnimation.FADE -> alpha = 1f - p
+                    else -> Unit
+                }
+            }
+    )
 }
 
 @Composable

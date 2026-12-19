@@ -129,12 +129,15 @@ import krazy.books.reader.model.LibrarySortBy
 import krazy.books.reader.model.LibraryToolbarAction
 import krazy.books.reader.model.LibraryToolbarMode
 import krazy.books.reader.model.LibraryViewMode
+import krazy.books.reader.services.crash.CrashLog
+import krazy.books.reader.services.crash.CrashReporter
 import krazy.books.reader.services.permissions.AppPermissions
 import krazy.books.reader.services.security.SecurityManager
 import krazy.books.reader.services.sync.CloudSyncManager
 import krazy.books.reader.ui.companion.CompanionOverlay
 import krazy.books.reader.ui.companion.CompanionTab
 import krazy.books.reader.ui.components.CoverImage
+import krazy.books.reader.ui.components.CrashReportDialog
 import krazy.books.reader.ui.components.KrazyOutlinedChip
 import krazy.books.reader.ui.components.KrazyTooltipIconButton
 import krazy.books.reader.ui.components.MetadataLinkText
@@ -195,6 +198,8 @@ class LibraryActivity : FragmentActivity() {
             val libSettings by viewModel.librarySettings.collectAsState()
             val secSettings by viewModel.securitySettings.collectAsState()
             val toolbarSettings by viewModel.toolbarSettings.collectAsState()
+            val readerTheme by viewModel.readerTheme.collectAsState()
+            val readerPageBackground by viewModel.readerPageBackground.collectAsState()
             val rflSettings by viewModel.rflSettings.collectAsState()
             val audioSettings by viewModel.audioSettings.collectAsState()
             val extractedPalette by viewModel.extractedPalette.collectAsState()
@@ -205,6 +210,16 @@ class LibraryActivity : FragmentActivity() {
             val showMissingPopup by viewModel.showMissingFilesPopup.collectAsState()
             val isScanning by viewModel.isScanning.collectAsState()
             val statusMessage by viewModel.statusMessage.collectAsState()
+
+            var pendingCrashLogs by remember { mutableStateOf<List<CrashLog>?>(null) }
+            LaunchedEffect(Unit) {
+                val crashLogs = withContext(Dispatchers.IO) {
+                    CrashReporter.loadPendingCrashLogs(this@LibraryActivity)
+                }
+                if (!crashLogs.isNullOrEmpty()) {
+                    pendingCrashLogs = crashLogs
+                }
+            }
 
             var unlocked by remember { mutableStateOf(!secSettings.passwordEnabled || app.isSessionUnlocked) }
             LaunchedEffect(secSettings.passwordEnabled) {
@@ -1101,11 +1116,12 @@ class LibraryActivity : FragmentActivity() {
                             LibraryThemePanel(
                                 settings = libSettings,
                                 toolbarSettings = toolbarSettings,
+                                readerTheme = readerTheme,
                                 onUpdateTheme = { m, hex -> viewModel.updateThemeSettings(m, hex) },
                                 onApplyWallpaperPreset = viewModel::applyWallpaperPreset,
                                 onApplyCustomWallpaper = viewModel::applyCustomWallpaper,
-                                onContrastRatioChange = viewModel::updateContrastRatio,
-                                onEyeComfortChange = viewModel::toggleEyeComfort,
+                                onRemoveCustomWallpaper = viewModel::removeCustomWallpaper,
+                                onApplyTheme = viewModel::applyTheme,
                                 onWallpaperMenuLeftChange = viewModel::setWallpaperMenuOnLeft,
                                 onListCoverSizeChange = viewModel::setListCoverSizePoint,
                                 onGridColumnsChange = viewModel::setGridColumns,
@@ -1313,6 +1329,17 @@ class LibraryActivity : FragmentActivity() {
                                     }
                                 },
                                 onDismiss = { showPermissionsDialog = false }
+                            )
+                        }
+
+                        val crashLogs = pendingCrashLogs
+                        if (unlocked && crashLogs != null && crashLogs.isNotEmpty()) {
+                            CrashReportDialog(
+                                logs = crashLogs,
+                                onDismiss = {
+                                    CrashReporter.markHandled(this@LibraryActivity)
+                                    pendingCrashLogs = null
+                                }
                             )
                         }
                     }
@@ -1754,7 +1781,7 @@ private fun DictionaryManagementDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (dictionaries.isEmpty()) {
-                    Text("No dictionaries loaded. Tap Add More to import StarDict, slob, MDict, or Babylon dictionary files.", style = MaterialTheme.typography.bodyMedium)
+                    Text("No dictionaries loaded. Tap Add More to import dictionary files.", style = MaterialTheme.typography.bodyMedium)
                 } else {
                     Text(
                         "Lookup order follows this list from top to bottom. Disable a dictionary to keep it installed but exclude it from results.",
@@ -1774,10 +1801,31 @@ private fun DictionaryManagementDialog(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(dict.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                     Text(
-                                        "${dict.entryCount} entries • ${dict.format.name.lowercase().replaceFirstChar { it.uppercase() }}",
+                                        "${dict.entryCount} entries",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (dict.author.isNotBlank()) {
+                                        Text(
+                                            "By ${dict.author}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (dict.language.isNotBlank()) {
+                                        Text(
+                                            dict.language,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (dict.description.isNotBlank()) {
+                                        Text(
+                                            dict.description.take(180),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     enabled = index > 0,

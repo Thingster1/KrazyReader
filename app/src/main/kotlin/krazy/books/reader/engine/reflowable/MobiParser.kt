@@ -2,18 +2,21 @@ package krazy.books.reader.engine.reflowable
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.util.Log
 import krazy.books.reader.engine.common.BoundedStreams
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ReaderException
-import krazy.libmobi.MobiBook
+import krazy.libmobi.MobiNative
 import java.io.File
 
 /**
  * MOBI/AZW/AZW3 support backed by libmobi (NDK). All low level parsing lives in the
- * packaged AAR; this object only adapts libmobi parts to the reflowable engine.
+ * packaged native library; this object only adapts libmobi parts to the reflowable engine.
  */
 object MobiParser {
+
+    private const val TAG = "MobiParser"
 
     data class MobiMetadataResult(
         val metadata: BookMetadata,
@@ -37,7 +40,7 @@ object MobiParser {
         val (file, spooled) = materialize(resolver, uri, cacheDir)
         val coverFile = File.createTempFile("mobi_cover_", ".img", cacheDir)
         try {
-            MobiBook(file).use { book ->
+            MobiNative(file).use { book ->
                 val m = book.metadata(coverFile)
                 val coverBytes = coverFile.takeIf { it.length() > 0L }?.readBytes()
                 return MobiMetadataResult(
@@ -54,8 +57,20 @@ object MobiParser {
                     coverBytes = coverBytes
                 )
             }
+        } catch (e: ReaderException) {
+            throw e
+        } catch (e: LinkageError) {
+            Log.e(TAG, "libmobi native library failed to load for ${file.name}", e)
+            throw ReaderException.NativeParserFailure(
+                "libmobi native library failed to load: ${e.rootMessage()}",
+                e
+            )
         } catch (t: Throwable) {
-            throw ReaderException.CorruptArchive("libmobi could not read MOBI metadata", t)
+            Log.e(TAG, "libmobi metadata extraction failed for ${file.name}", t)
+            throw ReaderException.NativeParserFailure(
+                "libmobi metadata extraction failed: ${t.rootMessage()}",
+                t
+            )
         } finally {
             runCatching { coverFile.delete() }
             if (spooled) runCatching { file.delete() }
@@ -72,25 +87,26 @@ object MobiParser {
         val (file, spooled) = materialize(resolver, uri, cacheDir)
         val assetDir = File(cacheDir, "mobi_${System.nanoTime()}")
         if (!assetDir.mkdirs() && !assetDir.isDirectory) {
+            runCatching { assetDir.deleteRecursively() }
             if (spooled) runCatching { file.delete() }
             throw ReaderException.CorruptArchive("Cannot create MOBI work directory")
         }
         try {
-            MobiBook(file).use { book ->
+            MobiNative(file).use { book ->
                 val meta = book.metadata(null)
                 val parts = book.extractParts(assetDir)
                 if (parts.isEmpty()) {
                     throw ReaderException.CorruptArchive("libmobi extracted no MOBI content")
                 }
 
-                val markup = parts.filter { it.isMarkup }.sortedBy { it.uid }
+                val markup = parts.filter { it.isMarkup() }.sortedBy { it.uid }
                 if (markup.isEmpty()) {
                     throw ReaderException.CorruptArchive("MOBI contains no markup parts")
                 }
 
                 val resourceFiles = LinkedHashMap<String, File>()
                 parts.asSequence()
-                    .filter { !it.isMarkup }
+                    .filter { !it.isMarkup() }
                     .forEach { part ->
                         resourceFiles[part.file.name] = part.file
                     }
@@ -129,10 +145,23 @@ object MobiParser {
                     assetDir = assetDir
                 )
             }
+        } catch (e: ReaderException) {
+            runCatching { assetDir.deleteRecursively() }
+            throw e
+        } catch (e: LinkageError) {
+            runCatching { assetDir.deleteRecursively() }
+            Log.e(TAG, "libmobi native library failed to load for ${file.name}", e)
+            throw ReaderException.NativeParserFailure(
+                "libmobi native library failed to load: ${e.rootMessage()}",
+                e
+            )
         } catch (t: Throwable) {
             runCatching { assetDir.deleteRecursively() }
-            if (t is ReaderException) throw t
-            throw ReaderException.CorruptArchive("libmobi could not parse MOBI", t)
+            Log.e(TAG, "libmobi parsing failed for ${file.name}", t)
+            throw ReaderException.NativeParserFailure(
+                "libmobi parsing failed: ${t.rootMessage()}",
+                t
+            )
         } finally {
             if (spooled) runCatching { file.delete() }
         }
@@ -148,6 +177,16 @@ object MobiParser {
         }
         val temp = BoundedStreams.spoolToTempFileIfNeeded(resolver, uri, cacheDir, "mobi_in_")
         return temp to true
+    }
+
+    private fun Throwable.rootMessage(): String {
+        var current: Throwable? = this
+        var last: Throwable = this
+        while (current != null) {
+            last = current
+            current = current.cause
+        }
+        return last.message?.takeIf { it.isNotBlank() } ?: last.javaClass.simpleName
     }
 
     private fun String.yearOrEmpty(): String {

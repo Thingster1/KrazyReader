@@ -4,6 +4,7 @@ import android.os.Process
 import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.RflFontFace
 import krazy.books.reader.model.RflSettings
+import krazy.books.reader.model.TocEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +27,36 @@ data class ChapterMeasurement(
     val isLiveMeasured: Boolean = false
 )
 
+data class MeasuredTocEntry(
+    val entry: TocEntry,
+    val chapterIndex: Int,
+    val startPage: Int,
+    val pages: Int,
+    val wordCount: Int
+)
+
+fun buildMeasuredTocFlow(
+    tocEntries: List<TocEntry>,
+    measurements: List<ChapterMeasurement>
+): List<MeasuredTocEntry> {
+    if (tocEntries.isEmpty()) return emptyList()
+    val byChapter = measurements.associateBy { it.chapterIndex }
+    return tocEntries.map { entry ->
+        val chapterIndex = entry.locator.chapterIndex.coerceAtLeast(0)
+        val precedingPages = measurements
+            .filter { it.chapterIndex < chapterIndex }
+            .sumOf { it.estimatedPages.coerceAtLeast(1) }
+        val measurement = byChapter[chapterIndex]
+        MeasuredTocEntry(
+            entry = entry,
+            chapterIndex = chapterIndex,
+            startPage = precedingPages + 1,
+            pages = (measurement?.estimatedPages ?: 1).coerceAtLeast(1),
+            wordCount = measurement?.wordCount ?: entry.wordCount
+        )
+    }
+}
+
 class ChapterMeasurer(
     private val sequentialSlots: Int = DEFAULT_SEQUENTIAL_SLOTS
 ) {
@@ -47,6 +78,8 @@ class ChapterMeasurer(
     private var currentSettings: RflSettings? = null
     private var currentViewportWidthDp: Int = 360
     private var currentViewportHeightDp: Int = 640
+    private val liveLock = Any()
+    private val pendingLivePages = HashMap<Int, Int>()
 
     private val _measurements = MutableStateFlow<List<ChapterMeasurement>>(emptyList())
     val measurements: StateFlow<List<ChapterMeasurement>> = _measurements.asStateFlow()
@@ -67,11 +100,18 @@ class ChapterMeasurer(
         viewportHeightDp: Int,
         anchorChapter: Int = 0
     ) {
+        val safeWidth = viewportWidthDp.coerceAtLeast(120)
+        val safeHeight = viewportHeightDp.coerceAtLeast(160)
+        val layoutChanged = currentSettings != null && (
+            currentSettings != settings ||
+                currentViewportWidthDp != safeWidth ||
+                currentViewportHeightDp != safeHeight
+            )
         measureJob?.cancel()
         currentChapters = chapters
         currentSettings = settings
-        currentViewportWidthDp = viewportWidthDp.coerceAtLeast(120)
-        currentViewportHeightDp = viewportHeightDp.coerceAtLeast(160)
+        currentViewportWidthDp = safeWidth
+        currentViewportHeightDp = safeHeight
         sequentialAnchor = anchorChapter.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
 
         if (chapters.isEmpty()) {
@@ -82,30 +122,46 @@ class ChapterMeasurer(
             return
         }
 
+        val pendingSnapshot = synchronized(liveLock) {
+            if (layoutChanged) pendingLivePages.clear()
+            pendingLivePages.toMap()
+        }
+
         measureJob = scope.launch {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             _isMeasuring.value = true
 
             val initial = stateMutex.withLock {
-                val existingByIndex = _measurements.value.associateBy { it.chapterIndex }
-                chapters.mapIndexed { idx, ch ->
+                val existingByIndex = if (layoutChanged) emptyMap() else _measurements.value.associateBy { it.chapterIndex }
+                chapters.mapIndexed { _, ch ->
                     val prev = existingByIndex[ch.index]
                     if (prev != null && prev.isLiveMeasured) {
                         prev.copy(title = ch.title, wordCount = ch.estimatedWords)
                     } else {
-                        val est = estimateChapterPages(
-                            chapter = ch,
-                            settings = settings,
-                            viewportWidthDp = currentViewportWidthDp,
-                            viewportHeightDp = currentViewportHeightDp
-                        )
-                        ChapterMeasurement(
-                            chapterIndex = ch.index,
-                            title = ch.title,
-                            estimatedPages = est,
-                            wordCount = ch.estimatedWords,
-                            isLiveMeasured = false
-                        )
+                        val pendingLive = pendingSnapshot[ch.index]
+                        if (pendingLive != null) {
+                            ChapterMeasurement(
+                                chapterIndex = ch.index,
+                                title = ch.title,
+                                estimatedPages = pendingLive.coerceAtLeast(1),
+                                wordCount = ch.estimatedWords,
+                                isLiveMeasured = true
+                            )
+                        } else {
+                            val est = estimateChapterPages(
+                                chapter = ch,
+                                settings = settings,
+                                viewportWidthDp = currentViewportWidthDp,
+                                viewportHeightDp = currentViewportHeightDp
+                            )
+                            ChapterMeasurement(
+                                chapterIndex = ch.index,
+                                title = ch.title,
+                                estimatedPages = est,
+                                wordCount = ch.estimatedWords,
+                                isLiveMeasured = false
+                            )
+                        }
                     }
                 }
             }
@@ -123,7 +179,7 @@ class ChapterMeasurer(
                     val targetPos = list.indexOfFirst { it.chapterIndex == chapters[idx].index }
                     if (targetPos < 0) return@withLock null
                     val currentItem = list[targetPos]
-                    if (currentItem.isLiveMeasured) return@withLock list
+                    if (currentItem.isLiveMeasured) return@withLock null
 
                     val ch = chapters[idx]
                     val est = estimateChapterPages(
@@ -210,16 +266,25 @@ class ChapterMeasurer(
      */
     fun reportLiveChapterPages(chapterIndex: Int, liveTotalPages: Int) {
         if (liveTotalPages < 1) return
-        val current = _measurements.value.toMutableList()
-        val idx = current.indexOfFirst { it.chapterIndex == chapterIndex }
-        if (idx >= 0) {
-            current[idx] = current[idx].copy(
-                estimatedPages = liveTotalPages,
-                isLiveMeasured = true
-            )
-            publishMeasurements(current)
+        synchronized(liveLock) {
+            pendingLivePages[chapterIndex] = liveTotalPages
+            val current = _measurements.value.toMutableList()
+            val idx = current.indexOfFirst { it.chapterIndex == chapterIndex }
+            if (idx >= 0) {
+                val existing = current[idx]
+                if (existing.estimatedPages != liveTotalPages || !existing.isLiveMeasured) {
+                    current[idx] = existing.copy(
+                        estimatedPages = liveTotalPages,
+                        isLiveMeasured = true
+                    )
+                    publishMeasurements(current)
+                }
+            }
         }
     }
+
+    fun measuredTocFlow(tocEntries: List<TocEntry>): List<MeasuredTocEntry> =
+        buildMeasuredTocFlow(tocEntries, _measurements.value)
 
     fun globalPageFor(chapterIndex: Int, subPage: Int): Int {
         val list = _measurements.value

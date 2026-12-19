@@ -9,8 +9,15 @@ import krazy.books.reader.engine.comic.ComicArchiveReader
 import krazy.books.reader.engine.common.MemoryManager
 import krazy.books.reader.engine.fxl.FxlDocumentEngine
 import krazy.books.reader.engine.reflowable.ChapterMeasurer
+import krazy.books.reader.engine.reflowable.MeasuredTocEntry
 import krazy.books.reader.engine.reflowable.ReflowableBookEngine
+import krazy.books.reader.engine.reflowable.ReflowThemeCss
+import krazy.books.reader.engine.reflowable.ReaderSurfaceResolver
+import krazy.books.reader.engine.reflowable.ReflowThemeSpec
 import krazy.books.reader.engine.reflowable.SpineChapter
+import krazy.books.reader.engine.reflowable.buildMeasuredTocFlow
+import krazy.books.reader.engine.reflowable.effectiveThemeForRendering
+import krazy.books.reader.engine.reflowable.toReflowSpec
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ComicLayoutMode
@@ -29,8 +36,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -42,6 +54,21 @@ private data class ResolvedCfiTarget(
     val chapterIndex: Int,
     val progressFraction: Float,
     val anchorId: String?
+)
+
+/**
+ * Everything the WebView needs to show one chapter, published as ONE atomic value.
+ * Previously the HTML and the locator were separate flows, so the WebView could load the new
+ * HTML against the old chapter index and then load it a second time, losing the start position.
+ * [version] increases on every load; the surface loads each version exactly once.
+ */
+data class LoadedChapterPage(
+    val html: String,
+    val baseUrl: String,
+    val version: Int,
+    val startAtEnd: Boolean = false,
+    val progress: Float = 0f,
+    val anchorId: String? = null
 )
 
 private object ReflowableCfiHelper {
@@ -75,8 +102,10 @@ private object ReflowableCfiHelper {
         if (raw.isEmpty() || chapters.isEmpty()) return null
 
         if (raw.startsWith("chapter:", ignoreCase = true)) {
-            val idx = raw.substringAfter(':').trim().toIntOrNull() ?: return null
-            return ResolvedCfiTarget(idx.coerceIn(0, chapters.lastIndex), 0f, null)
+            val payload = raw.substringAfter(':').trim()
+            val idx = payload.substringBefore('#').trim().toIntOrNull() ?: return null
+            val anchor = payload.substringAfter('#', "").trim().takeIf { it.isNotBlank() }
+            return ResolvedCfiTarget(idx.coerceIn(0, chapters.lastIndex), 0f, anchor)
         }
 
         val inner = raw.removePrefix("epubcfi(").removeSuffix(")").trim()
@@ -158,26 +187,37 @@ sealed class ActiveViewerHost(
     val curlSnapshot: StateFlow<Bitmap?> = _curlSnapshot.asStateFlow()
 
     private val snapshotLock = Any()
+    private val turnLock = Any()
 
-    fun captureTurnSnapshot() {
-        val req = snapshotRequester ?: return
-        val captured = runCatching { req() }.getOrNull() ?: return
-        if (captured.isRecycled) return
-        synchronized(snapshotLock) {
-            val prev = _curlSnapshot.value
-            _curlSnapshot.value = captured
-            if (prev != null && prev !== captured && !prev.isRecycled) {
-                runCatching { prev.recycle() }
+    protected fun advanceTurn(direction: Int) {
+        synchronized(turnLock) {
+            lastTurnDirection = direction
+            _turnEpoch.value = _turnEpoch.value + 1
+        }
+    }
+
+    protected fun primeTurnDirection(direction: Int) {
+        lastTurnDirection = direction
+    }
+
+    fun captureTurnSnapshot(): Boolean {
+        val req = synchronized(snapshotLock) { snapshotRequester }
+        val captured = req?.let { runCatching { it() }.getOrNull() }
+        return synchronized(snapshotLock) {
+            if (captured == null || captured.isRecycled) {
+                _curlSnapshot.value = null
+                false
+            } else {
+                _curlSnapshot.value = captured
+                true
             }
         }
     }
 
-    fun clearCurlSnapshot() {
+    fun clearCurlSnapshot(expected: Bitmap? = null) {
         synchronized(snapshotLock) {
-            val prev = _curlSnapshot.value
-            _curlSnapshot.value = null
-            if (prev != null && !prev.isRecycled) {
-                runCatching { prev.recycle() }
+            if (expected == null || _curlSnapshot.value === expected) {
+                _curlSnapshot.value = null
             }
         }
     }
@@ -217,8 +257,7 @@ class ComicViewerHost(
         val nextIdx = (_locator.value.pageIndex + step).coerceAtMost(total - 1)
         if (nextIdx == _locator.value.pageIndex) return@withLock false
         if (needsCurlSnapshot()) captureTurnSnapshot()
-        lastTurnDirection = 1
-        _turnEpoch.value += 1
+        advanceTurn(1)
         updatePage(nextIdx)
         true
     }
@@ -228,8 +267,7 @@ class ComicViewerHost(
         val prevIdx = (_locator.value.pageIndex - step).coerceAtLeast(0)
         if (prevIdx == _locator.value.pageIndex) return@withLock false
         if (needsCurlSnapshot()) captureTurnSnapshot()
-        lastTurnDirection = -1
-        _turnEpoch.value += 1
+        advanceTurn(-1)
         updatePage(prevIdx)
         true
     }
@@ -237,13 +275,13 @@ class ComicViewerHost(
     override suspend fun goTo(locator: Locator) = turnMutex.withLock {
         val total = reader?.pageCount ?: return@withLock
         val idx = locator.pageIndex.coerceIn(0, (total - 1).coerceAtLeast(0))
-        lastTurnDirection = 0
-        _turnEpoch.value += 1
+        clearCurlSnapshot()
+        advanceTurn(0)
         updatePage(idx)
     }
 
     private fun needsCurlSnapshot(): Boolean =
-        settingsRepo.animationSettings.value.pageTurnAnimation == PageTurnAnimation.CURL
+        settingsRepo.animationSettings.value.pageTurnAnimation != PageTurnAnimation.NONE
 
     private fun stepSize(): Int {
         val s = settingsRepo.comicSettings.value
@@ -289,6 +327,23 @@ class ReflowableViewerHost(
     private val hostScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var measureJob: Job? = null
 
+    val measuredTocFlow: StateFlow<List<MeasuredTocEntry>> =
+        combine(_toc, chapterMeasurer.measurements) { toc, measurements ->
+            buildMeasuredTocFlow(toc, measurements)
+        }.stateIn(
+            hostScope,
+            SharingStarted.Eagerly,
+            buildMeasuredTocFlow(_toc.value, chapterMeasurer.measurements.value)
+        )
+
+    init {
+        hostScope.launch {
+            settingsRepo.rflSettings.drop(1).collect {
+                engine?.let { eng -> scheduleChapterMeasurement(eng, delayMs = 60L) }
+            }
+        }
+    }
+
     @Volatile
     var webViewRef: WebView? = null
 
@@ -301,6 +356,8 @@ class ReflowableViewerHost(
     @Volatile
     var currentSubPageTotal: Int = 1
 
+    // Kept for call-site compatibility. The surface now reads the same values from
+    // LoadedChapterPage, which cannot be consumed by the wrong page load.
     @Volatile
     var pendingStartAtEnd: Boolean = false
 
@@ -310,8 +367,17 @@ class ReflowableViewerHost(
     @Volatile
     var pendingAnchorId: String? = null
 
+    // Kept for call-site compatibility; the surface uses chapterPage.
     private val _currentHtml = MutableStateFlow("")
     val currentHtml: StateFlow<String> = _currentHtml.asStateFlow()
+
+    private val _chapterPage = MutableStateFlow(LoadedChapterPage(html = "", baseUrl = "", version = 0))
+    val chapterPage: StateFlow<LoadedChapterPage> = _chapterPage.asStateFlow()
+
+    // Serialises chapter loads so rapid taps / settings changes can never interleave.
+    private val loadMutex = Mutex()
+    private val turnMutex = Mutex()
+    private var loadVersion = 0
 
     override suspend fun open(uri: Uri, locator: Locator?) {
         val eng = ReflowableBookEngine(context, uri, format)
@@ -337,6 +403,31 @@ class ReflowableViewerHost(
         scheduleChapterMeasurement(eng, delayMs = 150L)
     }
 
+    private var themePushJob: Job? = null
+
+    suspend fun currentThemeSpec(): ReflowThemeSpec {
+        val theme = settingsRepo.readerTheme.value
+        val pageBackground = settingsRepo.readerPageBackground.value
+        val palette = ReaderSurfaceResolver.resolve(context, pageBackground, theme)
+        return theme.effectiveThemeForRendering(palette).toReflowSpec(palette)
+    }
+
+
+    /** Pushes theme colours into the live page; no chapter reload. */
+    fun pushThemeToWebView() {
+        val wv = webViewRef ?: return
+        themePushJob?.cancel()
+        themePushJob = hostScope.launch {
+            val spec = currentThemeSpec()
+            val js = ReflowThemeCss.applyScript(ReflowThemeCss.resolve(spec))
+            withContext(Dispatchers.Main) {
+                if (webViewRef === wv) {
+                    runCatching { wv.evaluateJavascript(js, null) }
+                }
+            }
+        }
+    }
+
     fun attachWebView(webView: WebView) {
         webViewRef = webView
         memory.registerWebView(webView)
@@ -354,49 +445,62 @@ class ReflowableViewerHost(
         startAtEnd: Boolean = false,
         anchorId: String? = null
     ) {
-        val eng = engine ?: return
-        val clamped = index.coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
-        val clampedRatio = scrollRatio.coerceIn(0f, 1f)
-        val settings = settingsRepo.rflSettings.value
-        val tb = settingsRepo.toolbarSettings.value
-        val allowJs = settingsRepo.securitySettings.value.allowBookJs
-        eng.isJsAllowedFlag = allowJs
+        loadMutex.withLock {
+            val eng = engine ?: return@withLock
+            val clamped = index.coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
+            val clampedRatio = scrollRatio.coerceIn(0f, 1f)
+            val settings = settingsRepo.rflSettings.value
+            val allowJs = settingsRepo.securitySettings.value.allowBookJs
+            eng.isJsAllowedFlag = allowJs
 
-        currentSubPageIndex = 0
-        currentSubPageTotal = 1
-        pendingStartAtEnd = startAtEnd
-        pendingProgress = if (startAtEnd) 1f else clampedRatio
-        pendingAnchorId = anchorId
+            currentSubPageIndex = 0
+            currentSubPageTotal = 1
+            pendingStartAtEnd = startAtEnd
+            pendingProgress = if (startAtEnd) 1f else clampedRatio
+            pendingAnchorId = anchorId
 
-        val html = withContext(Dispatchers.IO) {
-            eng.getStyledChapterHtml(
+            val themeSpec = currentThemeSpec()
+            val html = withContext(Dispatchers.IO) {
+                eng.getStyledChapterHtml(
+                    chapterIndex = clamped,
+                    settings = settings,
+                    allowBookJs = allowJs,
+                    startAtEnd = startAtEnd,
+                    theme = themeSpec
+                )
+            }
+            val baseUrl = eng.assetBaseForChapter(clamped)
+
+            val total = eng.chapters.size.coerceAtLeast(1)
+            val title = eng.chapters.getOrNull(clamped)?.title ?: "Chapter ${clamped + 1}"
+            val cfi = ReflowableCfiHelper.build(
+                chapters = eng.chapters,
                 chapterIndex = clamped,
-                settings = settings,
-                allowBookJs = allowJs,
-                targetContrastRatio = tb.contrastRatio,
-                eyeComfort = tb.eyeComfortMode
+                subPageIndex = 0,
+                subPageTotal = 1,
+                progressFraction = pendingProgress,
+                anchorId = anchorId
+            ).ifBlank { "chapter:$clamped" }
+
+            // Locator first, page last: the WebView must never see new HTML with the old chapter.
+            _locator.value = Locator(
+                progressFraction = ((clamped + pendingProgress) / total.toFloat()).coerceIn(0f, 1f),
+                chapterIndex = clamped,
+                scrollOffsetRatio = pendingProgress,
+                cfi = cfi,
+                chapterTitle = title
+            )
+            _currentHtml.value = html
+            loadVersion += 1
+            _chapterPage.value = LoadedChapterPage(
+                html = html,
+                baseUrl = baseUrl,
+                version = loadVersion,
+                startAtEnd = startAtEnd,
+                progress = if (startAtEnd) 0f else clampedRatio,
+                anchorId = anchorId
             )
         }
-        _currentHtml.value = html
-
-        val total = eng.chapters.size.coerceAtLeast(1)
-        val title = eng.chapters.getOrNull(clamped)?.title ?: "Chapter ${clamped + 1}"
-        val cfi = ReflowableCfiHelper.build(
-            chapters = eng.chapters,
-            chapterIndex = clamped,
-            subPageIndex = 0,
-            subPageTotal = 1,
-            progressFraction = pendingProgress,
-            anchorId = anchorId
-        ).ifBlank { "chapter:$clamped" }
-
-        _locator.value = Locator(
-            progressFraction = ((clamped + pendingProgress) / total.toFloat()).coerceIn(0f, 1f),
-            chapterIndex = clamped,
-            scrollOffsetRatio = pendingProgress,
-            cfi = cfi,
-            chapterTitle = title
-        )
     }
 
     fun updateSubPageState(pageIdx: Int, totalPages: Int) {
@@ -427,69 +531,97 @@ class ReflowableViewerHost(
         )
     }
 
-    override suspend fun next(): Boolean {
+    override suspend fun next(): Boolean = turnMutex.withLock {
+        primeTurnDirection(1)
         val s = settingsRepo.rflSettings.value
         val wv = webViewRef
-        val wantCurl = needsCurlSnapshot() && curlSnapshot.value == null
+        val wantsSnapshot = needsTurnSnapshot()
+        var snapshotCaptured = false
+        var snapshotAttempted = false
 
         if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
             val movedInChapter = withContext(Dispatchers.Main) {
-                if (wantCurl) captureTurnSnapshot()
+                if (wantsSnapshot) {
+                    snapshotAttempted = true
+                    snapshotCaptured = captureTurnSnapshot()
+                }
                 evaluateJsBoolean(wv, "window.krazyNextSubPage && window.krazyNextSubPage()")
             }
             if (movedInChapter) {
-                lastTurnDirection = 1
-                _turnEpoch.value += 1
-                return true
+                if (!snapshotCaptured) clearCurlSnapshot()
+                advanceTurn(1)
+                return@withLock true
             }
-            if (wantCurl) clearCurlSnapshot()
         }
 
-        val total = engine?.chapters?.size ?: return false
+        val total = engine?.chapters?.size
+        if (total == null) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
         val current = _locator.value.chapterIndex
-        if (current + 1 >= total) return false
-        lastTurnDirection = 1
-        _turnEpoch.value += 1
+        if (current + 1 >= total) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
+        if (wantsSnapshot && !snapshotAttempted && wv != null) {
+            snapshotAttempted = true
+            snapshotCaptured = withContext(Dispatchers.Main) { captureTurnSnapshot() }
+        }
+        if (!snapshotCaptured) clearCurlSnapshot()
         loadChapter(current + 1)
-        return true
+        advanceTurn(1)
+        true
     }
 
-    override suspend fun prev(): Boolean {
+    override suspend fun prev(): Boolean = turnMutex.withLock {
+        primeTurnDirection(-1)
         val s = settingsRepo.rflSettings.value
         val wv = webViewRef
-        val wantCurl = needsCurlSnapshot() && curlSnapshot.value == null
+        val wantsSnapshot = needsTurnSnapshot()
+        var snapshotCaptured = false
+        var snapshotAttempted = false
 
         if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
             val movedInChapter = withContext(Dispatchers.Main) {
-                if (wantCurl) captureTurnSnapshot()
+                if (wantsSnapshot) {
+                    snapshotAttempted = true
+                    snapshotCaptured = captureTurnSnapshot()
+                }
                 evaluateJsBoolean(wv, "window.krazyPrevSubPage && window.krazyPrevSubPage()")
             }
             if (movedInChapter) {
-                lastTurnDirection = -1
-                _turnEpoch.value += 1
-                return true
+                if (!snapshotCaptured) clearCurlSnapshot()
+                advanceTurn(-1)
+                return@withLock true
             }
-            if (wantCurl) clearCurlSnapshot()
         }
 
         val current = _locator.value.chapterIndex
-        if (current <= 0) return false
-        lastTurnDirection = -1
-        _turnEpoch.value += 1
+        if (current <= 0) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
+        if (wantsSnapshot && !snapshotAttempted && wv != null) {
+            snapshotAttempted = true
+            snapshotCaptured = withContext(Dispatchers.Main) { captureTurnSnapshot() }
+        }
+        if (!snapshotCaptured) clearCurlSnapshot()
         loadChapter(current - 1, startAtEnd = true)
-        return true
+        advanceTurn(-1)
+        true
     }
 
-    private fun needsCurlSnapshot(): Boolean =
-        settingsRepo.animationSettings.value.pageTurnAnimation == PageTurnAnimation.CURL
+    private fun needsTurnSnapshot(): Boolean =
+        settingsRepo.animationSettings.value.pageTurnAnimation != PageTurnAnimation.NONE
 
-    override suspend fun goTo(locator: Locator) {
+    override suspend fun goTo(locator: Locator) = turnMutex.withLock {
+        clearCurlSnapshot()
         val eng = engine
         val resolved: ResolvedCfiTarget? = eng?.let { ReflowableCfiHelper.resolve(it.chapters, locator.cfi) }
         val targetChapter = resolved?.chapterIndex ?: locator.chapterIndex
         val targetRatio = resolved?.progressFraction?.takeIf { it > 0f } ?: locator.scrollOffsetRatio
-        lastTurnDirection = 0
-        _turnEpoch.value += 1
+        advanceTurn(0)
         loadChapter(
             index = targetChapter,
             scrollRatio = targetRatio,
@@ -506,11 +638,16 @@ class ReflowableViewerHost(
 
     private fun scheduleChapterMeasurement(eng: ReflowableBookEngine, delayMs: Long) {
         measureJob?.cancel()
-        val settingsSnapshot = settingsRepo.rflSettings.value
         val chaptersSnapshot = eng.chapters
         measureJob = hostScope.launch(Dispatchers.Default) {
             delay(delayMs)
-            chapterMeasurer.measureAll(chaptersSnapshot, settingsSnapshot, 412, 860)
+            chapterMeasurer.measureAll(
+                chapters = chaptersSnapshot,
+                settings = settingsRepo.rflSettings.value,
+                viewportWidthDp = 412,
+                viewportHeightDp = 860,
+                anchorChapter = _locator.value.chapterIndex
+            )
         }
     }
 
@@ -593,8 +730,7 @@ class FxlViewerHost(
         val nextIdx = (_locator.value.pageIndex + step).coerceAtMost(total - 1)
         if (nextIdx == _locator.value.pageIndex) return@withLock false
         if (needsCurlSnapshot()) captureTurnSnapshot()
-        lastTurnDirection = 1
-        _turnEpoch.value += 1
+        advanceTurn(1)
         updatePage(nextIdx)
         true
     }
@@ -604,21 +740,20 @@ class FxlViewerHost(
         val prevIdx = (_locator.value.pageIndex - step).coerceAtLeast(0)
         if (prevIdx == _locator.value.pageIndex) return@withLock false
         if (needsCurlSnapshot()) captureTurnSnapshot()
-        lastTurnDirection = -1
-        _turnEpoch.value += 1
+        advanceTurn(-1)
         updatePage(prevIdx)
         true
     }
 
     override suspend fun goTo(locator: Locator) = turnMutex.withLock {
         val total = engine?.pageCount ?: return@withLock
-        lastTurnDirection = 0
-        _turnEpoch.value += 1
+        clearCurlSnapshot()
+        advanceTurn(0)
         updatePage(locator.pageIndex.coerceIn(0, (total - 1).coerceAtLeast(0)))
     }
 
     private fun needsCurlSnapshot(): Boolean =
-        settingsRepo.animationSettings.value.pageTurnAnimation == PageTurnAnimation.CURL
+        settingsRepo.animationSettings.value.pageTurnAnimation != PageTurnAnimation.NONE
 
     fun updatePage(index: Int) {
         val total = (engine?.pageCount ?: 1).coerceAtLeast(1)

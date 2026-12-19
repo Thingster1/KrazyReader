@@ -79,8 +79,12 @@ import krazy.books.reader.model.LibraryToolbarAction
 import krazy.books.reader.model.LibraryToolbarMode
 import krazy.books.reader.model.RflSettings
 import krazy.books.reader.model.ToolbarSettings
+import krazy.books.reader.model.ReaderThemeSettings
+import krazy.books.reader.ui.components.ApplyScope
+import krazy.books.reader.ui.components.ApplyScopeSelector
 import krazy.books.reader.ui.components.KrazyOutlinedChip
-import krazy.books.reader.ui.components.WallpaperApplyAction
+import krazy.books.reader.ui.components.ThemePaletteControls
+import krazy.books.reader.ui.components.ThemeScopeSelector
 import krazy.books.reader.ui.components.WallpaperTileGridPicker
 import java.io.File
 import java.util.Locale
@@ -433,11 +437,12 @@ fun FolderWatcherFullScreenView(
 fun LibraryThemePanel(
     settings: LibrarySettings,
     toolbarSettings: ToolbarSettings,
+    readerTheme: ReaderThemeSettings,
     onUpdateTheme: (LibraryBgMode, Long?) -> Unit,
-    onApplyWallpaperPreset: (WallpaperPreset, WallpaperApplyAction) -> Unit,
-    onApplyCustomWallpaper: (String, WallpaperApplyAction) -> Unit,
-    onContrastRatioChange: (Float) -> Unit,
-    onEyeComfortChange: (Boolean) -> Unit,
+    onApplyWallpaperPreset: (WallpaperPreset, ApplyScope) -> Unit,
+    onApplyCustomWallpaper: (String, ApplyScope) -> Unit,
+    onRemoveCustomWallpaper: (String) -> Unit,
+    onApplyTheme: (ReaderThemeSettings, ApplyScope) -> Unit,
     onWallpaperMenuLeftChange: (Boolean) -> Unit,
     onListCoverSizeChange: (Int) -> Unit,
     onGridColumnsChange: (Int) -> Unit,
@@ -448,7 +453,8 @@ fun LibraryThemePanel(
 ) {
     val pctWidth = (settings.listCoverWidthFraction() * 100f).toInt()
     val effectiveOrder = settings.toolbarOrder.ifEmpty { LibraryToolbarAction.entries }
-    val maxContrast = if (toolbarSettings.eyeComfortMode) 11.0f else 14.0f
+    var backgroundScope by remember { mutableStateOf(ApplyScope.LIBRARY) }
+    var themeScope by remember { mutableStateOf(ApplyScope.LIBRARY) }
 
     InAppModalShell(title = "Books Appearance & Layout", onDismiss = onDismiss) {
         Column(
@@ -457,14 +463,18 @@ fun LibraryThemePanel(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("Wallpapers & Theme", style = MaterialTheme.typography.titleSmall)
+            ApplyScopeSelector(
+                title = "Background",
+                selected = backgroundScope,
+                onSelect = { backgroundScope = it }
+            )
             WallpaperTileGridPicker(
                 selectedPresetId = settings.selectedWallpaperPreset,
                 activeCustomUri = settings.bgImageUri,
                 customWallpaperUris = settings.customWallpaperUris,
-                menuOnLeft = toolbarSettings.wallpaperMenuOnLeft,
-                onApplyPreset = onApplyWallpaperPreset,
-                onApplyCustomUri = onApplyCustomWallpaper,
+                onApplyPreset = { preset -> onApplyWallpaperPreset(preset, backgroundScope) },
+                onApplyCustomUri = { uri -> onApplyCustomWallpaper(uri, backgroundScope) },
+                onRemoveCustomUri = onRemoveCustomWallpaper,
                 onImportWallpaper = onPickBackgroundImage
             )
 
@@ -517,19 +527,19 @@ fun LibraryThemePanel(
                 )
             }
 
-            Text(
-                "Target Contrast: ${String.format(Locale.US, "%.1f", toolbarSettings.contrastRatio.coerceIn(4.5f, maxContrast))}:1",
-                style = MaterialTheme.typography.titleSmall
+            HorizontalDivider()
+            ThemeScopeSelector(
+                selected = themeScope,
+                onSelect = { themeScope = it }
             )
-            Slider(
-                value = toolbarSettings.contrastRatio.coerceIn(4.5f, maxContrast),
-                onValueChange = onContrastRatioChange,
-                valueRange = 4.5f..14.0f
-            )
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("Eye Comfort Mode", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                Switch(checked = toolbarSettings.eyeComfortMode, onCheckedChange = onEyeComfortChange)
+            val displayedTheme = when (themeScope) {
+                ApplyScope.READER -> readerTheme
+                ApplyScope.LIBRARY, ApplyScope.BOTH -> ReaderThemeSettings.fromLegacy(toolbarSettings)
             }
+            ThemePaletteControls(
+                theme = displayedTheme,
+                onUpdateTheme = { transform -> onApplyTheme(transform(displayedTheme), themeScope) }
+            )
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text("Wallpaper Menu on Left", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                 Switch(checked = toolbarSettings.wallpaperMenuOnLeft, onCheckedChange = onWallpaperMenuLeftChange)

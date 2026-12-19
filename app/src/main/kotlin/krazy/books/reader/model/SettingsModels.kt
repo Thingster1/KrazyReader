@@ -1,6 +1,7 @@
 package krazy.books.reader.model
 
 import kotlinx.serialization.Serializable
+import krazy.books.reader.engine.reflowable.WallpaperPreset
 
 @Serializable
 enum class PageDirection { HORIZONTAL, VERTICAL }
@@ -115,12 +116,17 @@ data class RflSettings(
     val wallpaperCustomUri: String = "",
     val wallpaperMode: RflWallpaperMode = RflWallpaperMode.NONE
 ) {
-    fun primaryBgColorHex(): Long = when (backgroundType) {
-        RflBackgroundType.TEXTURE_PAPER -> 0xFFFBFBFD
-        RflBackgroundType.TEXTURE_PARCHMENT -> 0xFFF3F6FC
-        RflBackgroundType.TEXTURE_LINEN -> 0xFFF1F5F9
-        RflBackgroundType.TEXTURE_SLATE -> 0xFF0F172A
-        RflBackgroundType.SOLID, RflBackgroundType.IMAGE -> backgroundColorHex
+    fun primaryBgColorHex(): Long {
+        if (wallpaperMode != RflWallpaperMode.NONE && wallpaperPresetId.isNotBlank()) {
+            return WallpaperPreset.fromId(wallpaperPresetId).midColor.toLong() and 0xFFFFFFFFL
+        }
+        return when (backgroundType) {
+            RflBackgroundType.TEXTURE_PAPER -> 0xFFFBFBFD
+            RflBackgroundType.TEXTURE_PARCHMENT -> 0xFFF3F6FC
+            RflBackgroundType.TEXTURE_LINEN -> 0xFFF1F5F9
+            RflBackgroundType.TEXTURE_SLATE -> 0xFF0F172A
+            RflBackgroundType.SOLID, RflBackgroundType.IMAGE -> backgroundColorHex
+        }
     }
 
     fun effectiveHyphenationMode(): HyphenationMode =

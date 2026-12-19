@@ -12,6 +12,7 @@ import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.data.scanner.LibraryScanner
 import krazy.books.reader.engine.common.SevenZipArchives
 import krazy.books.reader.engine.fxl.PdfToEpubConverter
+import krazy.books.reader.services.crash.CrashReporter
 import krazy.books.reader.services.dictionary.DictionaryEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +21,7 @@ import kotlinx.coroutines.launch
 
 class KrazyApplication : Application(), ImageLoaderFactory {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: KrazyDatabase by lazy { KrazyDatabase.getInstance(this) }
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(this) }
@@ -34,8 +35,12 @@ class KrazyApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        CrashReporter.install(this)
         appScope.launch {
             runCatching { SevenZipArchives.ensureInitialized() }
+            // Touch dictionaryEngine after 7-Zip init so any BZ2 dictionary
+            // restored at startup has native archive support ready.
+            dictionaryEngine
             PdfToEpubConverter.cleanupCrashOrphans(database.folderWatcherDao())
         }
     }

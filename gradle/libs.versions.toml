@@ -54,6 +54,7 @@ sevenzipjbinding = "16.02-2.03.1"
 djvulibre = "0.1.4"
 flexmark = "0.64.8"
 paletteKtx = "1.0.0"
+xz = "1.9"
 
 
 [libraries]
@@ -124,6 +125,7 @@ sevenzipjbinding-android = { group = "com.sorrowblue.sevenzipjbinding", name = "
 djvulibre-aar = { group = "com.github.axet", name = "djvulibre", version.ref = "djvulibre" }
 flexmark = { group = "com.vladsch.flexmark", name = "flexmark", version.ref = "flexmark" }
 androidx-palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "paletteKtx" }
+xz = { group = "org.tukaani", name = "xz", version.ref = "xz" }
 
 
 [plugins]

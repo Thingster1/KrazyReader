@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,7 +68,12 @@ import krazy.books.reader.data.db.BookmarkEntity
 import krazy.books.reader.data.db.ChapterStatEntity
 import krazy.books.reader.data.db.ReadingSessionEntity
 import krazy.books.reader.engine.fxl.PdfToEpubConverter
+import krazy.books.reader.engine.reflowable.ChapterMeasurement
+import krazy.books.reader.engine.reflowable.MeasuredTocEntry
+import krazy.books.reader.engine.reflowable.ReaderSurfacePalette
+import krazy.books.reader.engine.reflowable.ReaderSurfaceResolver
 import krazy.books.reader.engine.reflowable.WallpaperPreset
+import krazy.books.reader.engine.reflowable.effectiveThemeForRendering
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.ComicColorMode
 import krazy.books.reader.model.FormatSniffer
@@ -76,9 +82,11 @@ import krazy.books.reader.model.Locator
 import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.QuickStat
 import krazy.books.reader.model.ReaderException
+import krazy.books.reader.model.ReaderThemeSettings
 import krazy.books.reader.model.RflWallpaperMode
 import krazy.books.reader.model.ToolbarAppearanceMode
 import krazy.books.reader.model.ViewerCategory
+import krazy.books.reader.model.withReaderTheme
 import krazy.books.reader.services.audio.AudioPlayerController
 import krazy.books.reader.services.audio.TtsChapterItem
 import krazy.books.reader.services.dictionary.DictionaryDefinition
@@ -86,10 +94,11 @@ import krazy.books.reader.services.permissions.AppPermissions
 import krazy.books.reader.services.sync.BrowserBridge
 import krazy.books.reader.ui.companion.CompanionOverlay
 import krazy.books.reader.ui.companion.CompanionTab
+import krazy.books.reader.ui.components.DictionaryPager
 import krazy.books.reader.ui.components.ShelfLinkQuery
 import krazy.books.reader.ui.components.StorageWalkerFullScreen
 import krazy.books.reader.ui.components.StorageWalkerMode
-import krazy.books.reader.ui.components.WallpaperApplyAction
+import krazy.books.reader.ui.components.ApplyScope
 import krazy.books.reader.ui.library.LibraryActivity
 import krazy.books.reader.ui.reader.viewers.ActiveViewerHost
 import krazy.books.reader.ui.reader.viewers.AudioViewerHost
@@ -111,6 +120,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import kotlin.math.roundToInt
+
+/** Neutral library settings so the reader never inherits the library palette (removed in L2). */
+private val ReaderNeutralLibrarySettings = krazy.books.reader.model.LibrarySettings(bgMode = LibraryBgMode.THEME)
 
 /**
  * Global Rule #1 & #2:
@@ -151,7 +163,6 @@ class ReaderActivity : FragmentActivity() {
                     val list = if (uriStr in s.customWallpaperUris) s.customWallpaperUris else s.customWallpaperUris + uriStr
                     s.copy(customWallpaperUris = list)
                 }
-                app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
                 activeHostFlow.value?.applySettings()
             }
         }
@@ -189,6 +200,22 @@ class ReaderActivity : FragmentActivity() {
             val svgSettings by app.settingsRepository.svgSettings.collectAsState()
             val audioSettings by app.settingsRepository.audioSettings.collectAsState()
             val toolbarSettings by app.settingsRepository.toolbarSettings.collectAsState()
+            val readerTheme by app.settingsRepository.readerTheme.collectAsState()
+            val pageBackground by app.settingsRepository.readerPageBackground.collectAsState()
+            val readerPalette by produceState<ReaderSurfacePalette?>(
+                initialValue = null,
+                readerTheme,
+                pageBackground
+            ) {
+                value = ReaderSurfaceResolver.resolve(this@ReaderActivity, pageBackground, readerTheme)
+            }
+            val effectiveReaderBgHex = readerPalette?.surfaceHex ?: pageBackground.primaryBgColorHex()
+            val effectiveReaderTheme = remember(readerTheme, readerPalette) {
+                readerTheme.effectiveThemeForRendering(readerPalette)
+            }
+            val themedToolbar = remember(toolbarSettings, effectiveReaderTheme) {
+                toolbarSettings.withReaderTheme(effectiveReaderTheme)
+            }
             val securitySettings by app.settingsRepository.securitySettings.collectAsState()
             val librarySettings by app.settingsRepository.librarySettings.collectAsState()
 
@@ -198,6 +225,7 @@ class ReaderActivity : FragmentActivity() {
             val chapterStats by (book?.id?.let { app.database.companionDao().observeChapterStats(it) }
                 ?: MutableStateFlow(emptyList())).collectAsState(initial = emptyList())
             val recentSessions by app.database.companionDao().observeRecentSessions().collectAsState(initial = emptyList())
+            val loadedDictionaries by app.dictionaryEngine.loadedDictionaries.collectAsState()
 
             var toolbarsVisible by remember { mutableStateOf(false) }
             var showSettingsSheet by remember { mutableStateOf(false) }
@@ -246,9 +274,10 @@ class ReaderActivity : FragmentActivity() {
             }
 
             KrazyTheme(
-                toolbarSettings = toolbarSettings,
-                librarySettings = librarySettings,
-                syncedViewerBgHex = rflSettings.primaryBgColorHex()
+                toolbarSettings = themedToolbar,
+                librarySettings = ReaderNeutralLibrarySettings,
+                syncedViewerBgHex = effectiveReaderBgHex,
+                syncedViewerPalette = readerPalette
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     Box(
@@ -277,6 +306,26 @@ class ReaderActivity : FragmentActivity() {
                                 val locator by active.locatorFlow.collectAsState()
                                 val meta by active.metadataFlow.collectAsState()
                                 val toc by active.tocFlow.collectAsState()
+                                val measuredToc: List<MeasuredTocEntry> = if (active is ReflowableViewerHost) {
+                                    active.measuredTocFlow.collectAsState().value
+                                } else {
+                                    remember(toc) {
+                                        toc.map { entry ->
+                                            MeasuredTocEntry(
+                                                entry = entry,
+                                                chapterIndex = entry.locator.chapterIndex,
+                                                startPage = (entry.locator.pageIndex + 1).coerceAtLeast(1),
+                                                pages = 1,
+                                                wordCount = entry.wordCount
+                                            )
+                                        }
+                                    }
+                                }
+                                val chapterMeasurements: List<ChapterMeasurement> = if (active is ReflowableViewerHost) {
+                                    active.chapterMeasurer.measurements.collectAsState().value
+                                } else {
+                                    emptyList()
+                                }
 
                                 // Connect notification & KMC Next/Prev chapter queue callbacks + continuous TTS page-advance
                                 AudioPlayerController.onTtsChapterSwitchCallback = { chapterIdx ->
@@ -348,7 +397,7 @@ class ReaderActivity : FragmentActivity() {
                                         host = active,
                                         comicSettings = comicSettings,
                                         animationSettings = animationSettings,
-                                        rflBgThemeHex = rflSettings.primaryBgColorHex(),
+                                        rflBgThemeHex = effectiveReaderBgHex,
                                         tapToTurnPages = toolbarSettings.tapToTurnPages,
                                         swipeToTurnPages = toolbarSettings.swipeToTurnPages,
                                         toolbarSettings = toolbarSettings,
@@ -364,7 +413,8 @@ class ReaderActivity : FragmentActivity() {
                                         tapToTurnPages = toolbarSettings.tapToTurnPages,
                                         swipeToTurnPages = toolbarSettings.swipeToTurnPages,
                                         toolbarSettings = toolbarSettings,
-                                        librarySettings = librarySettings,
+                                        readerTheme = readerTheme,
+                                        pageBackground = pageBackground,
                                         onTapLeft = onPrev,
                                         onTapCenter = onToggleToolbars,
                                         onTapRight = onNext,
@@ -449,9 +499,21 @@ class ReaderActivity : FragmentActivity() {
                                             }
                                         },
                                         onDictionaryLookup = { query ->
-                                            dictLookupQuery = query.split(' ').firstOrNull().orEmpty()
+                                            val fullQuery = query.trim()
+                                            val firstWord = fullQuery.split(Regex("\\s+"))
+                                                .firstOrNull()
+                                                .orEmpty()
+                                            dictLookupQuery = fullQuery
                                             lifecycleScope.launch {
-                                                dictResultsPopup = app.dictionaryEngine.lookup(dictLookupQuery)
+                                                var results = app.dictionaryEngine.lookup(fullQuery)
+                                                if (results.isEmpty() &&
+                                                    firstWord.isNotBlank() &&
+                                                    firstWord != fullQuery
+                                                ) {
+                                                    dictLookupQuery = firstWord
+                                                    results = app.dictionaryEngine.lookup(firstWord)
+                                                }
+                                                dictResultsPopup = results
                                             }
                                         },
                                         onDismiss = {
@@ -674,6 +736,8 @@ class ReaderActivity : FragmentActivity() {
                                                 toolbarSettings = toolbarSettings,
                                                 securitySettings = securitySettings,
                                                 librarySettings = librarySettings,
+                                                readerTheme = readerTheme,
+                                                pageBackground = pageBackground,
                                                 onSettingsApplied = { active.applySettings() },
                                                 onTriggerPdfReflow = {
                                                     showSettingsSheet = false
@@ -693,12 +757,16 @@ class ReaderActivity : FragmentActivity() {
                                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                                     )
                                                 },
-                                                onApplyWallpaperPreset = { preset, action ->
-                                                    applyWallpaperPreset(preset, action)
+                                                onApplyWallpaperPreset = { preset, scope ->
+                                                    applyWallpaperPreset(preset, scope)
                                                     active.applySettings()
                                                 },
-                                                onApplyCustomWallpaper = { uriStr, action ->
-                                                    applyCustomWallpaper(uriStr, action)
+                                                onApplyCustomWallpaper = { uriStr, scope ->
+                                                    applyCustomWallpaper(uriStr, scope)
+                                                    active.applySettings()
+                                                },
+                                                onRemoveCustomWallpaper = { uriStr ->
+                                                    removeCustomWallpaper(uriStr)
                                                     active.applySettings()
                                                 },
                                                 onDismiss = { showSettingsSheet = false }
@@ -726,7 +794,8 @@ class ReaderActivity : FragmentActivity() {
                                                 persistPosition(active)
                                             }
                                         },
-                                        onDismiss = { showTocOverlay = false }
+                                        onDismiss = { showTocOverlay = false },
+                                        measuredTocEntries = measuredToc
                                     )
                                 }
 
@@ -739,6 +808,8 @@ class ReaderActivity : FragmentActivity() {
                                         bookmarks = bookmarks,
                                         chapterStats = chapterStats,
                                         tocEntries = toc,
+                                        measuredTocEntries = measuredToc,
+                                        chapterMeasurements = chapterMeasurements,
                                         extractedImageNames = (active as? ReflowableViewerHost)?.engine?.extractedImages.orEmpty(),
                                         recentSessions = recentSessions,
                                         dictionaryEngine = app.dictionaryEngine,
@@ -824,25 +895,23 @@ class ReaderActivity : FragmentActivity() {
                                 title = "Dictionary: $dictLookupQuery",
                                 onDismiss = { dictResultsPopup = null }
                             ) {
-                                if (defs.isEmpty()) {
-                                    Text("No offline definition found for \"$dictLookupQuery\".")
-                                } else {
-                                    defs.take(3).forEach { def ->
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = Color.Transparent,
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { dictContextMenuTarget = def }
-                                        ) {
-                                            Column(Modifier.padding(10.dp)) {
-                                                Text("${def.headword} (${def.format.name})", style = MaterialTheme.typography.titleSmall)
-                                                Text(def.definition, style = MaterialTheme.typography.bodySmall)
-                                            }
-                                        }
-                                        Spacer(Modifier.height(6.dp))
-                                    }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(340.dp)
+                                ) {
+                                    DictionaryPager(
+                                        results = defs,
+                                        modifier = Modifier.fillMaxSize(),
+                                        dictionaries = loadedDictionaries,
+                                        emptyText = "No offline definition found for \"$dictLookupQuery\".",
+                                        saveLabel = "Actions",
+                                        onSaveDefinition = { def ->
+                                            dictResultsPopup = null
+                                            dictContextMenuTarget = def
+                                        },
+                                        testTagPrefix = "reader_dict"
+                                    )
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(onClick = {
@@ -1107,6 +1176,10 @@ class ReaderActivity : FragmentActivity() {
         loadingFlow.value = true
         lifecycleScope.launch {
             try {
+                reflowTempEpubFile?.let { old ->
+                    reflowTempEpubFile = null
+                    PdfToEpubConverter.deleteTempEpub(old, app.database.folderWatcherDao())
+                }
                 val title = currentHost.metadataFlow.value.title
                 val author = currentHost.metadataFlow.value.author
                 val tempEpub = PdfToEpubConverter.convertToTempEpub(
@@ -1186,10 +1259,18 @@ class ReaderActivity : FragmentActivity() {
         }
     }
 
-    private fun applyWallpaperPreset(preset: WallpaperPreset, action: WallpaperApplyAction) {
+    private fun applyWallpaperPreset(preset: WallpaperPreset, scope: ApplyScope) {
         lifecycleScope.launch {
-            if (action == WallpaperApplyAction.PAGE_BACKGROUND || action == WallpaperApplyAction.BOTH) {
-                app.settingsRepository.updateRflSettings {
+            if (scope == ApplyScope.LIBRARY || scope == ApplyScope.BOTH) {
+                app.settingsRepository.updateLibrarySettings {
+                    it.copy(
+                        selectedWallpaperPreset = preset.id,
+                        bgImageUri = ""
+                    )
+                }
+            }
+            if (scope == ApplyScope.READER || scope == ApplyScope.BOTH) {
+                app.settingsRepository.updateReaderPageBackground {
                     it.copy(
                         wallpaperMode = RflWallpaperMode.DIRECT,
                         wallpaperPresetId = preset.id,
@@ -1197,37 +1278,20 @@ class ReaderActivity : FragmentActivity() {
                     )
                 }
             }
-            when (action) {
-                WallpaperApplyAction.APP_THEME -> {
-                    app.settingsRepository.updateLibrarySettings {
-                        it.copy(
-                            selectedWallpaperPreset = preset.id,
-                            bgImageUri = "",
-                            bgMode = LibraryBgMode.IMAGE_ADAPTIVE
-                        )
-                    }
-                    app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
-                }
-                WallpaperApplyAction.BOTH -> {
-                    app.settingsRepository.updateLibrarySettings {
-                        it.copy(
-                            selectedWallpaperPreset = preset.id,
-                            bgImageUri = "",
-                            bgMode = LibraryBgMode.IMAGE_ADAPTIVE
-                        )
-                    }
-                    app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
-                }
-                WallpaperApplyAction.PAGE_BACKGROUND, WallpaperApplyAction.REMOVE -> Unit
-            }
             activeHostFlow.value?.applySettings()
         }
     }
 
-    private fun applyCustomWallpaper(uriStr: String, action: WallpaperApplyAction) {
+
+    private fun applyCustomWallpaper(uriStr: String, scope: ApplyScope) {
         lifecycleScope.launch {
-            if (action == WallpaperApplyAction.PAGE_BACKGROUND || action == WallpaperApplyAction.BOTH) {
-                app.settingsRepository.updateRflSettings {
+            if (scope == ApplyScope.LIBRARY || scope == ApplyScope.BOTH) {
+                app.settingsRepository.updateLibrarySettings {
+                    it.copy(bgImageUri = uriStr)
+                }
+            }
+            if (scope == ApplyScope.READER || scope == ApplyScope.BOTH) {
+                app.settingsRepository.updateReaderPageBackground {
                     it.copy(
                         wallpaperMode = RflWallpaperMode.DIRECT,
                         wallpaperCustomUri = uriStr,
@@ -1235,32 +1299,21 @@ class ReaderActivity : FragmentActivity() {
                     )
                 }
             }
-            when (action) {
-                WallpaperApplyAction.APP_THEME -> {
-                    app.settingsRepository.updateLibrarySettings {
-                        it.copy(bgImageUri = uriStr, bgMode = LibraryBgMode.IMAGE_ADAPTIVE)
-                    }
-                    app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
-                }
-                WallpaperApplyAction.BOTH -> {
-                    app.settingsRepository.updateLibrarySettings {
-                        it.copy(bgImageUri = uriStr, bgMode = LibraryBgMode.IMAGE_ADAPTIVE)
-                    }
-                    app.settingsRepository.updateToolbarSettings { it.copy(appearanceMode = ToolbarAppearanceMode.DEVICE) }
-                }
-                WallpaperApplyAction.REMOVE -> {
-                    app.settingsRepository.updateLibrarySettings { s ->
-                        val updated = s.customWallpaperUris - uriStr
-                        val nextActive = if (s.bgImageUri == uriStr) "" else s.bgImageUri
-                        s.copy(customWallpaperUris = updated, bgImageUri = nextActive)
-                    }
-                    app.settingsRepository.updateRflSettings { rfl ->
-                        if (rfl.wallpaperCustomUri == uriStr) {
-                            rfl.copy(wallpaperCustomUri = "", wallpaperMode = RflWallpaperMode.NONE)
-                        } else rfl
-                    }
-                }
-                WallpaperApplyAction.PAGE_BACKGROUND -> Unit
+            activeHostFlow.value?.applySettings()
+        }
+    }
+
+    private fun removeCustomWallpaper(uriStr: String) {
+        lifecycleScope.launch {
+            app.settingsRepository.updateLibrarySettings { s ->
+                val updated = s.customWallpaperUris - uriStr
+                val nextActive = if (s.bgImageUri == uriStr) "" else s.bgImageUri
+                s.copy(customWallpaperUris = updated, bgImageUri = nextActive)
+            }
+            app.settingsRepository.updateReaderPageBackground { bg ->
+                if (bg.wallpaperCustomUri == uriStr) {
+                    bg.copy(wallpaperCustomUri = "", wallpaperMode = RflWallpaperMode.NONE)
+                } else bg
             }
             activeHostFlow.value?.applySettings()
         }
@@ -1360,7 +1413,10 @@ class ReaderActivity : FragmentActivity() {
             host.release()
         }
         reflowTempEpubFile?.let { tmp ->
-            if (!isChangingConfigurations) tmp.delete()
+            reflowTempEpubFile = null
+            app.appScope.launch {
+                PdfToEpubConverter.deleteTempEpub(tmp, app.database.folderWatcherDao())
+            }
         }
         super.onDestroy()
     }

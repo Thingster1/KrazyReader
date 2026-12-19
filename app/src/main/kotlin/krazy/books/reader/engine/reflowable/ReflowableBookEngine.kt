@@ -63,6 +63,8 @@ data class CustomFontEntry(
  * - CSS multi-column horizontal pagination on <body> (shared rem/em typography with scroll mode's #kb-flow)
  *   with explicit px viewport/column geometry, retry on zero-size, and scrolled fallback if columns never form
  * - PAGE display mode is always horizontal pagination; the book's forced page/column breaks are neutralised
+ * - Position "pins" (last page / progress fraction / anchor) are re-applied on every measure pass, because
+ *   the page count keeps changing while images and fonts load. A reader page turn releases the pin.
  * - Configurable CSS hyphenation, anchor/progress seeking, and document.fonts recalculation
  */
 class ReflowableBookEngine(
@@ -234,10 +236,16 @@ class ReflowableBookEngine(
             BookFormat.EPUB -> openEpubStreaming(fallbackName)
             BookFormat.MOBI -> {
                 val mobi = MobiParser.parseBookChapters(resolver, uri, fallbackName, noLimit, context.cacheDir)
-                resourceMap.putAll(mobi.images)
-                mobiResourceFiles.putAll(mobi.resourceFiles)
-                mobiAssetDir = mobi.assetDir
-                registerConvertedChapters(mobi.metadata, mobi.htmlChapters)
+                try {
+                    resourceMap.putAll(mobi.images)
+                    mobiResourceFiles.putAll(mobi.resourceFiles)
+                    mobiAssetDir = mobi.assetDir
+                    registerConvertedChapters(mobi.metadata, mobi.htmlChapters)
+                } catch (t: Throwable) {
+                    runCatching { mobi.assetDir?.deleteRecursively() }
+                    if (mobiAssetDir == mobi.assetDir) mobiAssetDir = null
+                    throw t
+                }
             }
             BookFormat.CHM -> {
                 val chm = ChmParser.parse(resolver, uri, fallbackName)
@@ -343,38 +351,90 @@ class ReflowableBookEngine(
         val parsed = parseOpf(opfBytes, fallbackName)
         resolvedCoverPath = parsed.coverHref?.let(::resolveOpfPath)
 
-        val spineChapters = mutableListOf<SpineChapter>()
-        val builtToc = mutableListOf<TocEntry>()
+        val spineFullPaths = parsed.spineHrefs.map { resolveOpfPath(it) }
+        val pathToIndex = LinkedHashMap<String, Int>()
+        spineFullPaths.forEachIndexed { idx, path ->
+            pathToIndex.putIfAbsent(path, idx)
+            pathToIndex.putIfAbsent(normalizeRelativePath(path), idx)
+        }
+        val pathToIndexIgnoreCase = pathToIndex.entries.associate { it.key.lowercase(Locale.ROOT) to it.value }
 
-        val outlineTitles = parsed.navOrNcxHref?.let { navHref ->
+        fun mapTocItems(items: List<RawTocItem>): List<MappedTocItem> = items.mapNotNull { item ->
+            val chapterIndex = pathToIndex[item.path]
+                ?: pathToIndexIgnoreCase[item.path.lowercase(Locale.ROOT)]
+                ?: return@mapNotNull null
+            MappedTocItem(chapterIndex, item.title, item.fragment, item.level)
+        }
+
+        val navItems = parsed.navHref?.let { navHref ->
             val fullNavPath = resolveOpfPath(navHref)
-            readZipEntry(zf, fullNavPath)?.let { parseOutlineTitles(it) }
+            runCatching {
+                readZipEntry(zf, fullNavPath)?.let { parseNavToc(it, fullNavPath) } ?: emptyList()
+            }.getOrDefault(emptyList())
         }.orEmpty()
+        var tocItems = mapTocItems(navItems)
+        if (tocItems.isEmpty()) {
+            val ncxItems = parsed.ncxHref?.let { ncxHref ->
+                val fullNcxPath = resolveOpfPath(ncxHref)
+                runCatching {
+                    readZipEntry(zf, fullNcxPath)?.let { parseNcxToc(it, fullNcxPath) } ?: emptyList()
+                }.getOrDefault(emptyList())
+            }.orEmpty()
+            tocItems = mapTocItems(ncxItems)
+        }
 
-        // One spine item = one chapter. Never split, so the original file (head, body attrs, links) loads untouched.
-        parsed.spineHrefs.forEachIndexed { spineIdx, href ->
-            val fullPath = resolveOpfPath(href)
+        val navTitleByChapter = LinkedHashMap<Int, String>()
+        for (item in tocItems) {
+            if (!navTitleByChapter.containsKey(item.chapterIndex)) {
+                navTitleByChapter[item.chapterIndex] = item.title
+            }
+        }
+
+        val bookTitle = parsed.metadata.title
+        val spineChapters = parsed.spineHrefs.mapIndexed { spineIdx, _ ->
+            val fullPath = spineFullPaths[spineIdx]
             val uncompressedSize = zf.find(fullPath)?.size ?: 0L
-            val titleFromOutline = outlineTitles[href] ?: outlineTitles[normalizeRelativePath(href)]
-            val previewTitle = titleFromOutline ?: peekChapterTitle(zf, fullPath) ?: "Chapter ${spineIdx + 1}"
-            val chIdx = spineChapters.size
-            spineChapters.add(
-                SpineChapter(
-                    index = chIdx,
-                    title = previewTitle,
-                    assetPath = fullPath,
-                    inlineHtml = null,
-                    estimatedWords = ((uncompressedSize / 8L).toInt()).coerceAtLeast(120)
-                )
+            val headingTitle = peekChapterTitle(zf, fullPath, bookTitle)
+            val previewTitle = headingTitle ?: navTitleByChapter[spineIdx] ?: "Chapter ${spineIdx + 1}"
+            SpineChapter(
+                index = spineIdx,
+                title = previewTitle,
+                assetPath = fullPath,
+                inlineHtml = null,
+                estimatedWords = ((uncompressedSize / 8L).toInt()).coerceAtLeast(120)
             )
-            builtToc.add(
+        }
+
+        val builtToc = if (tocItems.isNotEmpty()) {
+            tocItems.mapIndexed { idx, item ->
+                val chapterTitle = spineChapters.getOrNull(item.chapterIndex)?.title ?: item.title
                 TocEntry(
-                    id = "ch_$chIdx",
-                    title = previewTitle,
-                    locator = Locator(chapterIndex = chIdx, chapterTitle = previewTitle),
-                    estimatedPages = max(1, ((uncompressedSize / 2000L).toInt()).coerceAtLeast(1))
+                    id = if (item.fragment.isBlank()) "toc_${idx}_ch${item.chapterIndex}"
+                    else "toc_${idx}_ch${item.chapterIndex}_${item.fragment}",
+                    title = item.title,
+                    locator = Locator(
+                        chapterIndex = item.chapterIndex,
+                        chapterTitle = chapterTitle,
+                        cfi = buildTocCfi(item.chapterIndex, item.fragment)
+                    ),
+                    level = item.level,
+                    estimatedPages = 0
                 )
-            )
+            }
+        } else {
+            spineChapters.map { ch ->
+                TocEntry(
+                    id = "ch_${ch.index}",
+                    title = ch.title,
+                    locator = Locator(
+                        chapterIndex = ch.index,
+                        chapterTitle = ch.title,
+                        cfi = buildTocCfi(ch.index, "")
+                    ),
+                    level = 0,
+                    estimatedPages = 0
+                )
+            }
         }
 
         if (spineChapters.isEmpty()) {
@@ -403,18 +463,25 @@ class ReflowableBookEngine(
                 id = "ch_${ch.index}",
                 title = ch.title,
                 locator = Locator(chapterIndex = ch.index, chapterTitle = ch.title),
-                estimatedPages = max(1, ch.estimatedWords / 280)
+                estimatedPages = 0
             )
         }
         metadata = meta.copy(totalChapters = spine.size)
     }
 
+    /**
+     * @param startAtEnd true when entering this chapter from the one AFTER it. The bridge then pins
+     *   the pager to the last page from the very first frame and keeps it there while images/fonts
+     *   change the page count, until the reader turns a page. Ignored outside PAGE mode.
+     */
     suspend fun getStyledChapterHtml(
         chapterIndex: Int,
         settings: RflSettings,
         allowBookJs: Boolean,
         targetContrastRatio: Float = 7.0f,
-        eyeComfort: Boolean = false
+        eyeComfort: Boolean = false,
+        startAtEnd: Boolean = false,
+        theme: ReflowThemeSpec? = null
     ): String {
         val chapter = chapters.getOrNull(chapterIndex)
             ?: return HtmlSplitter.wrapHtml("Empty", "", "<p>Chapter unavailable.</p>")
@@ -437,7 +504,7 @@ class ReflowableBookEngine(
 
         prefetchNextChapter(chapterIndex + 1)
         return buildInjectedChapterHtml(
-            rawHtml, chapter.assetPath, settings, allowBookJs, targetContrastRatio, eyeComfort
+            rawHtml, chapter.assetPath, settings, allowBookJs, targetContrastRatio, eyeComfort, startAtEnd, theme
         )
     }
 
@@ -485,7 +552,9 @@ class ReflowableBookEngine(
         settings: RflSettings,
         allowBookJs: Boolean,
         targetContrastRatio: Float = 7.0f,
-        eyeComfort: Boolean = false
+        eyeComfort: Boolean = false,
+        startAtEnd: Boolean = false,
+        theme: ReflowThemeSpec? = null
     ): String {
         val doc = Jsoup.parse(rawHtml)
         if (!allowBookJs) {
@@ -521,17 +590,19 @@ class ReflowableBookEngine(
         val effectiveLang = settings.hyphenationLanguage.ifBlank { metadata.language.ifBlank { "en" } }
         doc.selectFirst("html")?.attr("lang", effectiveLang)
 
-        val primaryBg = settings.primaryBgColorHex()
-        val textHexCss = ContrastAndTexture.accessibleHexCss(
-            bgHex = primaryBg,
-            targetRatio = targetContrastRatio,
+        val themeSpec = theme ?: ReflowThemeSpec(
+            bgHex = settings.primaryBgColorHex(),
+            textHex = null,
+            linkHex = null,
+            accentHex = null,
+            contrastRatio = targetContrastRatio,
             eyeComfort = eyeComfort
         )
-        val linkHexCss = ContrastAndTexture.accessibleLinkHexCss(
-            bgHex = primaryBg,
-            targetRatio = targetContrastRatio,
-            eyeComfort = eyeComfort
-        )
+        val themeVars = ReflowThemeCss.resolve(themeSpec)
+        // The native layer paints background/wallpaper; the page itself stays transparent.
+        val primaryBg = "transparent"
+        val textHexCss = "var(--krazy-fg)"
+        val linkHexCss = "var(--krazy-link)"
         val isRfxl = metadata.isFixedLayoutRfxl
 
         // Books often ship their own viewport (fixed width or initial-scale) which
@@ -558,29 +629,53 @@ class ReflowableBookEngine(
         val useCustomFont = fontFace == RflFontFace.CUSTOM_FOLDER && customPath.isNotBlank()
         val hasExplicitFontFace = useCustomFont || fontFace != RflFontFace.BOOK_DEFAULT
 
+        // Resolve every custom font face (ttf/otf/ttc/otc, sibling files, collection
+        // sub-fonts, target-role expansion, mono/duospace sub-fonts) and register
+        // each face key in the asset path handler registry.
+        val customFaces: List<CustomFontFaceSpec> = if (useCustomFont) resolveCustomFontFaces(customPath, context) else emptyList()
+        for (f in customFaces) {
+            customFontRegistry[f.fontKey] = f.sourceUriOrPath
+        }
+        if (useCustomFont) {
+            // Base key for the custom path itself (kept for compatibility with the legacy single @font-face URL).
+            val baseExt = customPath.substringAfterLast('.', "").lowercase(Locale.ROOT).ifBlank { "ttf" }
+            val baseKey = Integer.toHexString(customPath.hashCode()) + "." + baseExt
+            customFontRegistry[baseKey] = customPath
+        }
+        val customMonoFaces = customFaces.filter { it.isMonospaceOrDuospace }
+        val monoWiringCss = if (customMonoFaces.isNotEmpty()) {
+            "\npre, code, kbd, samp { font-family: 'KrazyCustomMono', monospace !important; }"
+        } else {
+            ""
+        }
         val fontFaceCss = when {
             useCustomFont -> {
-                val fName = if (customPath.startsWith("content://")) {
-                    DocumentFile.fromSingleUri(context, Uri.parse(customPath))?.name ?: "custom.ttf"
+                if (customFaces.isNotEmpty()) {
+                    buildMultiFaceCss(customFaces) + monoWiringCss
                 } else {
-                    File(customPath.removePrefix("file://")).name
+                    // No faces could be resolved (unexpected custom path): keep the legacy single @font-face.
+                    val fName = if (customPath.startsWith("content://")) {
+                        DocumentFile.fromSingleUri(context, Uri.parse(customPath))?.name ?: "custom.ttf"
+                    } else {
+                        File(customPath.removePrefix("file://")).name
+                    }
+                    val ext = fName.substringAfterLast('.', "ttf").lowercase(Locale.ROOT)
+                        .filter { it.isLetterOrDigit() }
+                        .ifBlank { "ttf" }
+                    // ASCII-safe key: the asset loader hands the handler a DECODED path, so an encoded name never matched.
+                    val fontKey = Integer.toHexString(customPath.hashCode()) + "." + ext
+                    customFontRegistry[fontKey] = customPath
+                    // No format() hint on purpose: an unsupported hint (e.g. 'collection') makes Chromium skip the source.
+                    """
+                    @font-face {
+                        font-family: 'KrazyCustomFont';
+                        src: url('https://appassets.androidplatform.net/book/krazy-user-font/$fontKey');
+                        font-weight: normal;
+                        font-style: normal;
+                        font-display: swap;
+                    }
+                    """.trimIndent()
                 }
-                val ext = fName.substringAfterLast('.', "ttf").lowercase(Locale.ROOT)
-                    .filter { it.isLetterOrDigit() }
-                    .ifBlank { "ttf" }
-                // ASCII-safe key: the asset loader hands the handler a DECODED path, so an encoded name never matched.
-                val fontKey = Integer.toHexString(customPath.hashCode()) + "." + ext
-                customFontRegistry[fontKey] = customPath
-                // No format() hint on purpose: an unsupported hint (e.g. 'collection') makes Chromium skip the source.
-                """
-                @font-face {
-                    font-family: 'KrazyCustomFont';
-                    src: url('https://appassets.androidplatform.net/book/krazy-user-font/$fontKey');
-                    font-weight: normal;
-                    font-style: normal;
-                    font-display: swap;
-                }
-                """.trimIndent()
             }
             fontFace.assetFontName != null -> {
                 """
@@ -597,7 +692,11 @@ class ReflowableBookEngine(
         }
 
         val fontFamilyRule = when {
-            useCustomFont -> "font-family: 'KrazyCustomFont', serif !important;"
+            useCustomFont -> {
+                val base = "font-family: 'KrazyCustomFont', serif !important;"
+                if (customMonoFaces.isNotEmpty()) base + " pre, code, kbd, samp { font-family: 'KrazyCustomMono', monospace !important; }"
+                else base
+            }
             fontFace != RflFontFace.BOOK_DEFAULT -> "font-family: ${fontFace.cssFamily} !important;"
             else -> ""
         }
@@ -705,9 +804,14 @@ class ReflowableBookEngine(
                 page-break-after: auto !important;
                 column-span: none !important;
             }
+            /* Colour on every container. font-size / line-height stay forced only on
+               block text elements; div and span are left alone so drop caps and other
+               em-sized inline spans keep the book's own em values. */
             body p, body li, body blockquote, body div, body section, body article, body span {
                 color: $textHexCss !important;
                 -webkit-text-fill-color: $textHexCss !important;
+            }
+            body p, body li, body blockquote, body section, body article {
                 font-size: inherit !important;
                 line-height: inherit !important;
             }
@@ -747,51 +851,27 @@ class ReflowableBookEngine(
                 break-after: avoid !important;
                 page-break-after: avoid !important;
             }
-<<<<<<< HEAD
-            /* Prevent multi-column fragmentainers from slicing images across columns
-               or clipping them outside the usable column height (--kb-colh). */
+            /* Replaced content cannot split, so forcing break-inside:avoid on an
+               image taller than the column made Chromium drop it from the column
+               flow entirely (empty space, no picture). Cap the height to the usable
+               column height (--kb-colh is set by the bridge), let it scale naturally,
+               and do not request an avoid-break on the image or its wrapper. */
             html body img, html body svg, html body video, html body canvas {
                 display: block !important;
                 max-width: 100% !important;
-                width: auto !important;
                 max-height: var(--kb-colh, calc(100vh - ${padVRem}rem - 4px)) !important;
+                width: auto !important;
                 height: auto !important;
                 object-fit: contain !important;
                 margin-left: auto !important;
                 margin-right: auto !important;
-                break-inside: avoid !important;
-                page-break-inside: avoid !important;
-            }
-            html body figure, html body picture, html body .image, html body .illustration {
-                display: block !important;
-                max-width: 100% !important;
-                max-height: var(--kb-colh, calc(100vh - ${padVRem}rem - 4px)) !important;
-                width: auto !important;
-                height: auto !important;
-                min-height: 0 !important;
-                overflow: hidden !important;
-                break-inside: avoid !important;
-                page-break-inside: avoid !important;
-=======
-            /* Replaced content cannot split, so forcing break-inside:avoid on an
-               image taller than the column made Chromium drop it from the column
-               flow entirely (the "pictures never show in Page mode" bug). Cap the
-               height to the usable column height, let it scale naturally, and do
-               not request an avoid-break on the image itself. */
-            html body img, html body svg, html body video {
-                max-width: 100% !important;
-                max-height: calc(100vh - ${padVRem}rem) !important;
-                height: auto !important;
-                object-fit: contain !important;
                 break-inside: auto !important;
                 page-break-inside: auto !important;
             }
-            /* Same trap can be inherited from the book's figure/picture wrapper. */
             html body figure, html body picture {
                 max-width: 100% !important;
                 break-inside: auto !important;
                 page-break-inside: auto !important;
->>>>>>> 14587e882ea441ad5d92cf3c5049df6e70c7a151
             }
             body pre, body code {
                 white-space: pre-wrap !important;
@@ -812,7 +892,7 @@ class ReflowableBookEngine(
                 ""
             }
             val pageBreakCss = if (settings.displayMode == RflDisplayMode.SCROLL && settings.scrollPageBreaks) {
-                "background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(100vh - 2px), rgba(11,87,208,0.18) calc(100vh - 1px), transparent 100vh);"
+                "background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(100vh - 2px), var(--krazy-divider) calc(100vh - 1px), transparent 100vh);"
             } else {
                 ""
             }
@@ -833,7 +913,6 @@ class ReflowableBookEngine(
                 -webkit-text-size-adjust: 100% !important;
                 text-size-adjust: 100% !important;
                 font-size: 16px !important;
-<<<<<<< HEAD
             }
             #kb-clip {
                 background-color: transparent !important;
@@ -842,16 +921,6 @@ class ReflowableBookEngine(
                 box-sizing: border-box !important;
                 overflow-wrap: break-word;
             }
-=======
-            }
-            #kb-clip {
-                background-color: transparent !important;
-                color: $textHexCss !important;
-                -webkit-text-fill-color: $textHexCss !important;
-                box-sizing: border-box !important;
-                overflow-wrap: break-word;
-            }
->>>>>>> 14587e882ea441ad5d92cf3c5049df6e70c7a151
             /* Typography and margins belong to the inner flow ONLY. Applying the
                same em-based font-size and rem padding to both #kb-clip and its
                child #kb-flow multiplied the user's font size (em compounds) and
@@ -896,6 +965,7 @@ class ReflowableBookEngine(
         }
 
         val horizontalModeFlag = if (isHorizontalPaginated) "true" else "false"
+        val startAtEndFlag = if (isHorizontalPaginated && startAtEnd) "true" else "false"
         val bridgeScript = """
             <script>
             (function() {
@@ -906,6 +976,12 @@ class ReflowableBookEngine(
                 window.__krazyTotalPages = 0;
                 window.__krazyCols = $colsCfg;
                 window.__krazyStride = 0;
+                // Position pins. The page count keeps changing while images and fonts load,
+                // so "go to last page / fraction / anchor" is re-applied on every measure pass
+                // until the reader turns a page (which releases the pins).
+                window.__krazyPinEnd = $startAtEndFlag;
+                window.__krazyPinFrac = -1;
+                window.__krazyPinAnchor = '';
                 var __measureTimer = 0;
 
                 var CFG = { mt: $mTop, mb: $mBottom, ml: $mLeft, mr: $mRight };
@@ -916,6 +992,11 @@ class ReflowableBookEngine(
                     var fs = 16;
                     try { fs = parseFloat(window.getComputedStyle(document.documentElement).fontSize) || 16; } catch (e) {}
                     return fs;
+                }
+                function releasePins() {
+                    window.__krazyPinEnd = false;
+                    window.__krazyPinFrac = -1;
+                    window.__krazyPinAnchor = '';
                 }
 
                 function pagerEl() { return document.body; }
@@ -996,12 +1077,34 @@ class ReflowableBookEngine(
                 }
 
                 function countPages() {
-                    if (!window.__krazyHorizontalMode) return 1;
+                    if (!window.__krazyHorizontalMode) return countScrollPages();
                     var stride = strideWidth();
                     if (!(stride > 0)) stride = viewW();
                     var sw = totalColumnWidth();
                     if (sw <= 0) return 1;
                     return Math.max(1, Math.round(sw / stride));
+                }
+
+                function scrollViewportHeight() {
+                    return Math.max(viewH(), 100);
+                }
+
+                function countScrollPages() {
+                    var de = document.documentElement;
+                    var body = document.body;
+                    var sh = Math.max(
+                        de ? (de.scrollHeight || 0) : 0,
+                        body ? (body.scrollHeight || 0) : 0
+                    );
+                    if (!(sh > 0)) return 1;
+                    return Math.max(1, Math.ceil(sh / scrollViewportHeight()));
+                }
+
+                function currentScrollPage(total) {
+                    var de = document.documentElement;
+                    var body = document.body;
+                    var top = window.pageYOffset || (de ? de.scrollTop : 0) || (body ? body.scrollTop : 0) || 0;
+                    return clampPage(Math.floor(top / scrollViewportHeight()), total);
                 }
 
                 // Page turns must be instant. Measuring the full multi-column
@@ -1020,6 +1123,23 @@ class ReflowableBookEngine(
                     return Math.max(0, Math.min(t - 1, n | 0));
                 }
 
+                // Only valid while the pager transform is 'none' (i.e. inside krazyMeasure,
+                // right after applyBodyLayout), so rect.left is the untransformed column position.
+                function anchorPageUntransformed(id, total) {
+                    try {
+                        var el = document.getElementById(id);
+                        if (!el) {
+                            var named = document.getElementsByName(id);
+                            el = named && named.length ? named[0] : null;
+                        }
+                        if (!el) return -1;
+                        var stride = strideWidth();
+                        if (!(stride > 0)) return -1;
+                        var r = el.getBoundingClientRect();
+                        return Math.max(0, Math.min(total - 1, Math.floor(r.left / stride)));
+                    } catch (e) { return -1; }
+                }
+
                 function applyPage(idx, total) {
                     var b = pagerEl();
                     if (!b) return;
@@ -1034,29 +1154,61 @@ class ReflowableBookEngine(
 
                 window.krazyMeasure = function() {
                     if (!window.__krazyHorizontalMode) {
-                        notify(0, 1);
-                        return 1;
+                        var scrollTotal = countScrollPages();
+                        var scrollIdx = currentScrollPage(scrollTotal);
+                        window.__krazyTotalPages = scrollTotal;
+                        window.__krazyPageIndex = scrollIdx;
+                        window.__krazyLastReportedTotal = scrollTotal;
+                        notify(scrollIdx, scrollTotal);
+                        return scrollTotal;
                     }
                     applyBodyLayout();
                     window.__krazyTotalPages = countPages();
                     var total = window.__krazyTotalPages;
-                    window.__krazyPageIndex = clampPage(window.__krazyPageIndex, total);
-                    applyPage(window.__krazyPageIndex, total);
+                    var idx;
+                    if (window.__krazyPinEnd) {
+                        idx = Math.max(0, total - 1);
+                    } else if (window.__krazyPinAnchor) {
+                        var ap = anchorPageUntransformed(window.__krazyPinAnchor, total);
+                        idx = ap >= 0 ? ap : clampPage(window.__krazyPageIndex, total);
+                    } else if (window.__krazyPinFrac >= 0) {
+                        idx = Math.min(total - 1, Math.floor(window.__krazyPinFrac * total));
+                    } else {
+                        idx = clampPage(window.__krazyPageIndex, total);
+                    }
+                    window.__krazyPageIndex = idx;
+                    applyPage(idx, total);
                     return total;
                 };
 
                 window.krazyGoSubPage = function(idx) {
                     if (!window.__krazyHorizontalMode) return false;
+                    releasePins();
                     var total = cachedPages();
                     window.__krazyPageIndex = clampPage(idx, total);
                     applyPage(window.__krazyPageIndex, total);
                     return true;
                 };
 
+                // Land on the last page and stay there while the page count settles.
+                window.krazyGoLastSubPage = function() {
+                    if (!window.__krazyHorizontalMode) {
+                        try { window.scrollTo(0, Math.max(0, (document.documentElement.scrollHeight || 0) - viewH())); } catch (e) {}
+                        return true;
+                    }
+                    window.__krazyPinEnd = true;
+                    window.__krazyPinFrac = -1;
+                    window.__krazyPinAnchor = '';
+                    window.krazyMeasure();
+                    return true;
+                };
+                window.krazyGoToLastPage = window.krazyGoLastSubPage;
+
                 window.krazyNextSubPage = function() {
                     if (!window.__krazyHorizontalMode) return false;
                     var total = cachedPages();
                     if (window.__krazyPageIndex + 1 < total) {
+                        releasePins();
                         window.__krazyPageIndex += 1;
                         applyPage(window.__krazyPageIndex, total);
                         return true;
@@ -1067,6 +1219,7 @@ class ReflowableBookEngine(
                 window.krazyPrevSubPage = function() {
                     if (!window.__krazyHorizontalMode) return false;
                     if (window.__krazyPageIndex > 0) {
+                        releasePins();
                         var total = cachedPages();
                         window.__krazyPageIndex -= 1;
                         applyPage(window.__krazyPageIndex, total);
@@ -1075,11 +1228,43 @@ class ReflowableBookEngine(
                     return false;
                 };
 
+                // Keeps the fraction pinned across later layout changes until the reader turns a page.
                 window.krazyGoToProgress = function(fraction) {
-                    if (!window.__krazyHorizontalMode) return false;
-                    var total = cachedPages();
                     var frac = Math.max(0, Math.min(1, Number(fraction) || 0));
-                    return window.krazyGoSubPage(Math.min(total - 1, Math.floor(frac * total)));
+                    if (!window.__krazyHorizontalMode) {
+                        try {
+                            var maxY = Math.max(0, (document.documentElement.scrollHeight || 0) - viewH());
+                            window.scrollTo(0, Math.round(maxY * frac));
+                        } catch (e) {}
+                        return true;
+                    }
+                    window.__krazyPinEnd = false;
+                    window.__krazyPinAnchor = '';
+                    window.__krazyPinFrac = frac;
+                    window.krazyMeasure();
+                    return true;
+                };
+
+                // Returns false when the element does not exist so the caller can fall back.
+                window.krazyScrollToAnchor = function(id) {
+                    try {
+                        if (!id) return false;
+                        var el = document.getElementById(id);
+                        if (!el) {
+                            var named = document.getElementsByName(id);
+                            el = named && named.length ? named[0] : null;
+                        }
+                        if (!el) return false;
+                        if (!window.__krazyHorizontalMode) {
+                            el.scrollIntoView();
+                            return true;
+                        }
+                        window.__krazyPinEnd = false;
+                        window.__krazyPinFrac = -1;
+                        window.__krazyPinAnchor = id;
+                        window.krazyMeasure();
+                        return true;
+                    } catch (e) { return false; }
                 };
 
                 window.krazyExtractVisiblePageText = function(includeCode) {
@@ -1111,6 +1296,18 @@ class ReflowableBookEngine(
                         return (clone.innerText || clone.textContent || '').trim();
                     }
                     return visible.join('. ');
+                };
+
+                window.krazyApplyTheme = function(fg, link, accent, selection, divider) {
+                    try {
+                        var r = document.documentElement;
+                        if (fg) r.style.setProperty('--krazy-fg', fg);
+                        if (link) r.style.setProperty('--krazy-link', link);
+                        if (accent) r.style.setProperty('--krazy-accent', accent);
+                        if (selection) r.style.setProperty('--krazy-selection', selection);
+                        if (divider) r.style.setProperty('--krazy-divider', divider);
+                        if (window.KrazyBridge && window.KrazyBridge.onThemeApplied) window.KrazyBridge.onThemeApplied();
+                    } catch (e) {}
                 };
 
                 function scheduleMeasure() {
@@ -1204,6 +1401,36 @@ class ReflowableBookEngine(
                 });
                 window.addEventListener('resize', function() { scheduleMeasure(); });
 
+                var __krazyScrollTimer = 0;
+                function scheduleScrollNotify() {
+                    if (window.__krazyHorizontalMode || __krazyScrollTimer) return;
+                    __krazyScrollTimer = setTimeout(function() {
+                        __krazyScrollTimer = 0;
+                        try {
+                            var total = countScrollPages();
+                            var idx = currentScrollPage(total);
+                            if (window.__krazyPageIndex !== idx || window.__krazyLastReportedTotal !== total) {
+                                window.__krazyTotalPages = total;
+                                window.__krazyPageIndex = idx;
+                                window.__krazyLastReportedTotal = total;
+                                notify(idx, total);
+                            }
+                        } catch (e) {}
+                    }, 60);
+                }
+                window.addEventListener('scroll', scheduleScrollNotify, { passive: true });
+
+                // Entering from the next chapter: pin to the last page immediately so the
+                // first page never flashes; later measure passes keep it pinned.
+                if (window.__krazyPinEnd) {
+                    try { window.krazyMeasure(); } catch (e) {}
+                }
+
+                try {
+                    if (window.KrazyBridge && window.KrazyBridge.onThemeRequested) window.KrazyBridge.onThemeRequested();
+                } catch (e) {}
+
+
                 setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 80);
                 setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 300);
                 setTimeout(function() { try { window.krazyMeasure(); } catch (e) {} }, 900);
@@ -1211,6 +1438,7 @@ class ReflowableBookEngine(
             </script>
         """.trimIndent()
 
+        doc.head().append("<style id=\"krazy-reader-theme-vars\">${ReflowThemeCss.rootCss(themeVars)}</style>")
         doc.head().append("<style id=\"krazy-reader-theme\">$rfxlStyle</style>")
         doc.body().append(bridgeScript)
         return doc.outerHtml()
@@ -1362,7 +1590,8 @@ class ReflowableBookEngine(
             val clean = normalizeRelativePath(path)
 
             if (clean.startsWith("krazy-user-font/")) {
-                val fontKey = clean.removePrefix("krazy-user-font/")
+                // Strip any fragment/query so registry lookups match the plain key.
+                val fontKey = clean.removePrefix("krazy-user-font/").substringBefore('#').substringBefore('?')
                 val targetPath = customFontRegistry[fontKey]
                 if (!targetPath.isNullOrBlank()) {
                     if (targetPath.startsWith("content://")) {
@@ -1549,11 +1778,11 @@ class ReflowableBookEngine(
         return normalizeRelativePath("$opfBaseDir/$rel")
     }
 
-    private fun peekChapterTitle(zf: SevenZipArchive, path: String): String? {
+    private fun peekChapterTitle(zf: SevenZipArchive, path: String, bookTitle: String? = null): String? {
         val bytes = readZipEntry(zf, path) ?: return null
         if (bytes.isEmpty()) return null
         return runCatching {
-            HtmlSplitter.extractXhtmlTitle(decodeHtmlBytes(bytes))
+            HtmlSplitter.extractXhtmlTitle(decodeHtmlBytes(bytes), bookTitle)
         }.getOrNull()
     }
 
@@ -1568,11 +1797,33 @@ class ReflowableBookEngine(
         }.getOrNull()
     }
 
+    private data class ManifestItem(
+        val id: String,
+        val href: String,
+        val mediaType: String,
+        val properties: Set<String>
+    )
+
     private data class ParsedOpf(
         val metadata: BookMetadata,
         val spineHrefs: List<String>,
-        val navOrNcxHref: String?,
+        val navHref: String?,
+        val ncxHref: String?,
         val coverHref: String?
+    )
+
+    private data class RawTocItem(
+        val title: String,
+        val path: String,
+        val fragment: String,
+        val level: Int
+    )
+
+    private data class MappedTocItem(
+        val chapterIndex: Int,
+        val title: String,
+        val fragment: String,
+        val level: Int
     )
 
     private fun parseOpf(bytes: ByteArray, fallbackName: String): ParsedOpf {
@@ -1588,11 +1839,9 @@ class ReflowableBookEngine(
         var isRfxl = false
         var coverMetaId: String? = null
         var coverPropHref: String? = null
-        val manifest = LinkedHashMap<String, String>()
-        val manifestMedia = LinkedHashMap<String, String>()
+        val manifest = LinkedHashMap<String, ManifestItem>()
         val spineIds = mutableListOf<String>()
-        var navHref: String? = null
-        var ncxHref: String? = null
+        var spineTocId: String? = null
 
         for (el in doc.allElements) {
             when (el.localTagName()) {
@@ -1618,15 +1867,19 @@ class ReflowableBookEngine(
                 "item" -> {
                     val id = el.attr("id").trim()
                     val href = el.attr("href").trim()
-                    val props = el.attr("properties").trim().split(Regex("\\s+"))
                     val media = el.attr("media-type").trim()
+                    val props = el.attr("properties").trim().split(Regex("\\s+"))
+                        .filter { it.isNotBlank() }
+                        .map { it.lowercase(Locale.ROOT) }
+                        .toSet()
                     if (id.isNotBlank() && href.isNotBlank()) {
-                        manifest[id] = href
-                        manifestMedia[id] = media
-                        if ("nav" in props) navHref = href
+                        manifest[id] = ManifestItem(id, href, media, props)
                         if ("cover-image" in props && coverPropHref == null) coverPropHref = href
-                        if (media.contains("ncx", ignoreCase = true)) ncxHref = href
                     }
+                }
+                "spine" -> {
+                    val tocId = el.attr("toc").trim()
+                    if (tocId.isNotBlank()) spineTocId = tocId
                 }
                 "itemref" -> {
                     el.attr("idref").trim().takeIf { it.isNotBlank() }?.let { spineIds.add(it) }
@@ -1635,16 +1888,40 @@ class ReflowableBookEngine(
         }
 
         val coverHref = coverPropHref
-            ?: coverMetaId?.let { manifest[it] }
-            ?: manifest.entries.firstOrNull { (id, href) ->
-                val media = manifestMedia[id].orEmpty().lowercase(Locale.ROOT)
+            ?: coverMetaId?.let { manifest[it]?.href }
+            ?: manifest.values.firstOrNull { item ->
+                val media = item.mediaType.lowercase(Locale.ROOT)
                 media.startsWith("image/") && (
-                    id.contains("cover", ignoreCase = true) ||
-                        href.contains("cover", ignoreCase = true)
+                    item.id.contains("cover", ignoreCase = true) ||
+                        item.href.contains("cover", ignoreCase = true)
                     )
-            }?.value
+            }?.href
 
-        val spineHrefs = spineIds.mapNotNull { manifest[it] }
+        val navItem = manifest.values.firstOrNull { item ->
+            "nav" in item.properties && (
+                item.mediaType.isBlank() ||
+                    item.mediaType.contains("html", ignoreCase = true) ||
+                    item.mediaType.contains("xml", ignoreCase = true)
+                )
+        } ?: manifest.values.firstOrNull { "nav" in it.properties }
+            ?: manifest.values.firstOrNull { item ->
+                val media = item.mediaType.lowercase(Locale.ROOT)
+                (media == "application/xhtml+xml" || media == "text/html") && (
+                    item.id.equals("nav", ignoreCase = true) ||
+                        item.id.equals("toc", ignoreCase = true) ||
+                        item.href.substringAfterLast('/').substringBeforeLast('.')
+                            .let { it.equals("nav", true) || it.equals("toc", true) || it.contains("contents", true) }
+                    )
+            }
+
+        val ncxItem = spineTocId?.let { manifest[it] }
+            ?: manifest.values.firstOrNull { item ->
+                val media = item.mediaType.lowercase(Locale.ROOT)
+                media.contains("dtbncx") || media.contains("ncx")
+            }
+            ?: manifest.values.firstOrNull { it.href.lowercase(Locale.ROOT).endsWith(".ncx") }
+
+        val spineHrefs = spineIds.mapNotNull { manifest[it]?.href }
         val meta = BookMetadata(
             title = title,
             author = author,
@@ -1657,32 +1934,122 @@ class ReflowableBookEngine(
             format = BookFormat.EPUB,
             isFixedLayoutRfxl = isRfxl
         )
-        return ParsedOpf(meta, spineHrefs, navHref ?: ncxHref, coverHref)
+        return ParsedOpf(meta, spineHrefs, navItem?.href, ncxItem?.href, coverHref)
     }
 
-    private fun parseOutlineTitles(bytes: ByteArray): Map<String, String> {
-        val map = LinkedHashMap<String, String>()
-        runCatching {
-            val text = decodeHtmlBytes(bytes)
-            val doc = Jsoup.parse(text)
-            doc.select("a[href]").forEach { a ->
-                val rawHref = a.attr("href").substringBefore('#')
-                val label = a.text().trim()
-                if (rawHref.isNotBlank() && label.isNotBlank()) {
-                    map[rawHref] = label
-                    map[normalizeRelativePath(rawHref)] = label
-                }
-            }
-            doc.select("navPoint").forEach { np ->
-                val label = np.selectFirst("navLabel text")?.text()?.trim().orEmpty()
-                val rawSrc = np.selectFirst("content")?.attr("src")?.substringBefore('#').orEmpty()
-                if (rawSrc.isNotBlank() && label.isNotBlank()) {
-                    map[rawSrc] = label
-                    map[normalizeRelativePath(rawSrc)] = label
+    private fun buildTocCfi(chapterIndex: Int, fragment: String): String =
+        if (fragment.isBlank()) "chapter:$chapterIndex" else "chapter:$chapterIndex#$fragment"
+
+    private fun resolveTocHref(href: String, documentPath: String): Pair<String, String>? {
+        val raw = href.trim()
+        if (raw.isEmpty()) return null
+        val lower = raw.lowercase(Locale.ROOT)
+        if (lower.startsWith("http:") || lower.startsWith("https:") ||
+            lower.startsWith("mailto:") || lower.startsWith("javascript:") ||
+            lower.startsWith("data:")
+        ) return null
+
+        val hashIdx = raw.indexOf('#')
+        val pathPart = if (hashIdx >= 0) raw.substring(0, hashIdx) else raw
+        val fragmentRaw = if (hashIdx >= 0) raw.substring(hashIdx + 1) else ""
+        val queryIdx = pathPart.indexOf('?')
+        val pathOnly = if (queryIdx >= 0) pathPart.substring(0, queryIdx) else pathPart
+        val documentDir = documentPath.substringBeforeLast('/', "")
+        val resolvedPath = when {
+            pathOnly.isBlank() -> normalizeRelativePath(documentPath)
+            pathOnly.startsWith("/") -> normalizeRelativePath(pathOnly)
+            documentDir.isBlank() -> normalizeRelativePath(pathOnly)
+            else -> normalizeRelativePath("$documentDir/$pathOnly")
+        }
+        val fragment = runCatching {
+            URLDecoder.decode(fragmentRaw, "UTF-8")
+        }.getOrDefault(fragmentRaw).trim()
+        return resolvedPath to fragment
+    }
+
+    private fun Element.epubTypeTokens(): Set<String> {
+        val tokens = HashSet<String>()
+        for (attr in attributes()) {
+            val key = attr.key.lowercase(Locale.ROOT)
+            if (key == "epub:type" || key.endsWith(":type")) {
+                attr.value.lowercase(Locale.ROOT).split(Regex("\\s+")).forEach { token ->
+                    if (token.isNotBlank()) tokens.add(token)
                 }
             }
         }
-        return map
+        return tokens
+    }
+
+    private fun parseNavToc(bytes: ByteArray, navPath: String): List<RawTocItem> {
+        val text = decodeHtmlBytes(bytes)
+        val doc = runCatching {
+            Jsoup.parse(text, "", JsoupXmlParser.xmlParser())
+        }.getOrElse { Jsoup.parse(text) }
+
+        val navs = doc.select("nav")
+        val tocNav = navs.firstOrNull { "toc" in it.epubTypeTokens() }
+            ?: navs.firstOrNull { nav ->
+                nav.attr("role").equals("doc-toc", ignoreCase = true) ||
+                    nav.attr("id").equals("toc", ignoreCase = true)
+            }
+            ?: return emptyList()
+
+        val out = ArrayList<RawTocItem>()
+
+        fun walkList(list: Element, depth: Int) {
+            val items = list.children().filter { it.localTagName() == "li" }
+            for (li in items) {
+                val anchor = li.select("a[href]").firstOrNull { it.closest("li") === li }
+                if (anchor != null) {
+                    val label = anchor.text().trim()
+                    val href = anchor.attr("href").trim()
+                    if (label.isNotBlank() && href.isNotBlank()) {
+                        resolveTocHref(href, navPath)?.let { (path, fragment) ->
+                            out.add(RawTocItem(label, path, fragment, depth))
+                        }
+                    }
+                }
+                val nestedLists = li.select("ol, ul").filter { it.closest("li") === li }
+                for (nested in nestedLists) {
+                    walkList(nested, depth + 1)
+                }
+            }
+        }
+
+        val topLists = tocNav.children().filter { it.localTagName() == "ol" || it.localTagName() == "ul" }
+        if (topLists.isEmpty()) {
+            tocNav.select("ol, ul").firstOrNull()?.let { walkList(it, 0) }
+        } else {
+            topLists.forEach { walkList(it, 0) }
+        }
+        return out
+    }
+
+    private fun parseNcxToc(bytes: ByteArray, ncxPath: String): List<RawTocItem> {
+        val doc = Jsoup.parse(ByteArrayInputStream(bytes), "UTF-8", "", JsoupXmlParser.xmlParser())
+        val navMap = doc.allElements.firstOrNull { it.localTagName() == "navmap" } ?: return emptyList()
+        val out = ArrayList<RawTocItem>()
+
+        fun walk(parent: Element, depth: Int) {
+            val points = parent.children().filter { it.localTagName() == "navpoint" }
+            for (point in points) {
+                val label = point.children()
+                    .firstOrNull { it.localTagName() == "navlabel" }
+                    ?.text()?.trim().orEmpty()
+                val src = point.children()
+                    .firstOrNull { it.localTagName() == "content" }
+                    ?.attr("src")?.trim().orEmpty()
+                if (label.isNotBlank() && src.isNotBlank()) {
+                    resolveTocHref(src, ncxPath)?.let { (path, fragment) ->
+                        out.add(RawTocItem(label, path, fragment, depth))
+                    }
+                }
+                walk(point, depth + 1)
+            }
+        }
+
+        walk(navMap, 0)
+        return out
     }
 
     private fun countWords(html: String): Int {

@@ -67,6 +67,8 @@ import krazy.books.reader.model.ComicSettings
 import krazy.books.reader.model.DjvuSettings
 import krazy.books.reader.model.HyphenationMode
 import krazy.books.reader.model.LibrarySettings
+import krazy.books.reader.model.ReaderPageBackgroundSettings
+import krazy.books.reader.model.ReaderThemeSettings
 import krazy.books.reader.model.PageDirection
 import krazy.books.reader.model.PageTurnAnimation
 import krazy.books.reader.model.PdfSettings
@@ -78,6 +80,7 @@ import krazy.books.reader.model.SettingValue
 import krazy.books.reader.model.SvgSettings
 import krazy.books.reader.model.TocViewMode
 import krazy.books.reader.model.ToolbarAppearanceMode
+import krazy.books.reader.model.withReaderTheme
 import krazy.books.reader.model.ToolbarSettings
 import krazy.books.reader.model.ViewerCategory
 import krazy.books.reader.model.XpsSettings
@@ -85,7 +88,10 @@ import krazy.books.reader.services.security.SecurityManager
 import krazy.books.reader.ui.components.KrazyOutlinedChip
 import krazy.books.reader.ui.components.KrazyTooltipIconButton
 import krazy.books.reader.ui.components.KrazyUnderlinedTab
-import krazy.books.reader.ui.components.WallpaperApplyAction
+import krazy.books.reader.ui.components.ApplyScope
+import krazy.books.reader.ui.components.ApplyScopeSelector
+import krazy.books.reader.ui.components.ThemePaletteControls
+import krazy.books.reader.ui.components.ThemeScopeSelector
 import krazy.books.reader.ui.components.WallpaperTileGridPicker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -117,13 +123,16 @@ fun ReaderSettingsSheet(
     toolbarSettings: ToolbarSettings,
     securitySettings: SecuritySettings,
     librarySettings: LibrarySettings,
+    readerTheme: ReaderThemeSettings,
+    pageBackground: ReaderPageBackgroundSettings,
     onSettingsApplied: () -> Unit,
     onTriggerPdfReflow: () -> Unit,
     onImportDictionary: () -> Unit,
     onPickFontsFolder: () -> Unit,
     onImportWallpaper: () -> Unit,
-    onApplyWallpaperPreset: (WallpaperPreset, WallpaperApplyAction) -> Unit,
-    onApplyCustomWallpaper: (String, WallpaperApplyAction) -> Unit,
+    onApplyWallpaperPreset: (WallpaperPreset, ApplyScope) -> Unit,
+    onApplyCustomWallpaper: (String, ApplyScope) -> Unit,
+    onRemoveCustomWallpaper: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val defaultTab = when (activeCategory) {
@@ -240,7 +249,8 @@ fun ReaderSettingsSheet(
                     SettingsFragmentTab.PAGE -> PageAppearanceAndAnimationFragment(
                         animation = animationSettings,
                         toolbar = toolbarSettings,
-                        rfl = rflSettings,
+                        theme = readerTheme,
+                        pageBg = pageBackground,
                         librarySettings = librarySettings,
                         onUpdateAnimation = { t ->
                             scope.launch {
@@ -254,9 +264,23 @@ fun ReaderSettingsSheet(
                                 onSettingsApplied()
                             }
                         },
+                        onApplyTheme = { t, scopeTarget ->
+                            scope.launch {
+                                when (scopeTarget) {
+                                    ApplyScope.READER -> settingsRepo.updateReaderTheme { t }
+                                    ApplyScope.LIBRARY -> settingsRepo.updateToolbarSettings { it.withReaderTheme(t) }
+                                    ApplyScope.BOTH -> {
+                                        settingsRepo.updateReaderTheme { t }
+                                        settingsRepo.updateToolbarSettings { it.withReaderTheme(t) }
+                                    }
+                                }
+                                onSettingsApplied()
+                            }
+                        },
                         onImportWallpaper = onImportWallpaper,
                         onApplyWallpaperPreset = onApplyWallpaperPreset,
-                        onApplyCustomWallpaper = onApplyCustomWallpaper
+                        onApplyCustomWallpaper = onApplyCustomWallpaper,
+                        onRemoveCustomWallpaper = onRemoveCustomWallpaper
                     )
                     SettingsFragmentTab.SECURITY -> SecuritySettingsFragment(
                         security = securitySettings,
@@ -615,22 +639,32 @@ private fun RflSliderRow(
 private fun PageAppearanceAndAnimationFragment(
     animation: AnimationSettings,
     toolbar: ToolbarSettings,
-    rfl: RflSettings,
+    theme: ReaderThemeSettings,
+    pageBg: ReaderPageBackgroundSettings,
     librarySettings: LibrarySettings,
     onUpdateAnimation: ((AnimationSettings) -> AnimationSettings) -> Unit,
     onUpdateToolbar: ((ToolbarSettings) -> ToolbarSettings) -> Unit,
+    onApplyTheme: (ReaderThemeSettings, ApplyScope) -> Unit,
     onImportWallpaper: () -> Unit,
-    onApplyWallpaperPreset: (WallpaperPreset, WallpaperApplyAction) -> Unit,
-    onApplyCustomWallpaper: (String, WallpaperApplyAction) -> Unit
+    onApplyWallpaperPreset: (WallpaperPreset, ApplyScope) -> Unit,
+    onApplyCustomWallpaper: (String, ApplyScope) -> Unit,
+    onRemoveCustomWallpaper: (String) -> Unit
 ) {
-    Text("Wallpapers & Surface", style = MaterialTheme.typography.titleMedium)
+    var backgroundScope by remember { mutableStateOf(ApplyScope.READER) }
+    var themeScope by remember { mutableStateOf(ApplyScope.READER) }
+
+    ApplyScopeSelector(
+        title = "Background",
+        selected = backgroundScope,
+        onSelect = { backgroundScope = it }
+    )
     WallpaperTileGridPicker(
-        selectedPresetId = rfl.wallpaperPresetId.ifBlank { "dusk" },
-        activeCustomUri = rfl.wallpaperCustomUri,
+        selectedPresetId = pageBg.wallpaperPresetId.ifBlank { "dusk" },
+        activeCustomUri = pageBg.wallpaperCustomUri,
         customWallpaperUris = librarySettings.customWallpaperUris,
-        menuOnLeft = toolbar.wallpaperMenuOnLeft,
-        onApplyPreset = onApplyWallpaperPreset,
-        onApplyCustomUri = onApplyCustomWallpaper,
+        onApplyPreset = { preset -> onApplyWallpaperPreset(preset, backgroundScope) },
+        onApplyCustomUri = { uri -> onApplyCustomWallpaper(uri, backgroundScope) },
+        onRemoveCustomUri = onRemoveCustomWallpaper,
         onImportWallpaper = onImportWallpaper
     )
 
@@ -642,130 +676,18 @@ private fun PageAppearanceAndAnimationFragment(
     )
 
     HorizontalDivider()
-    Text("Contrast & Eye Comfort (HSL)", style = MaterialTheme.typography.titleMedium)
-    val maxContrast = if (toolbar.eyeComfortMode) 11.0f else 14.0f
-    Text(
-        "Target Contrast: ${String.format(Locale.US, "%.1f", toolbar.contrastRatio.coerceIn(4.5f, maxContrast))}:1",
-        style = MaterialTheme.typography.bodyMedium
+    ThemeScopeSelector(
+        selected = themeScope,
+        onSelect = { themeScope = it }
     )
-    Slider(
-        value = toolbar.contrastRatio.coerceIn(4.5f, maxContrast),
-        onValueChange = { v -> onUpdateToolbar { it.copy(contrastRatio = v) } },
-        valueRange = 4.5f..14.0f,
-        modifier = Modifier.testTag("page_contrast_slider")
-    )
-    ToggleRow(
-        label = "Eye Comfort Mode (Soften #FFF/#000 & Cap ~11:1)",
-        checked = toolbar.eyeComfortMode,
-        testTag = "eye_comfort_switch",
-        onCheckedChange = { v -> onUpdateToolbar { it.copy(eyeComfortMode = v) } }
-    )
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        listOf(
-            ToolbarAppearanceMode.DEVICE to "Default Blue/Black/White",
-            ToolbarAppearanceMode.CUSTOM_PALETTE to "Custom Palette",
-            ToolbarAppearanceMode.SYNC_VIEWER_BG to "Sync Viewer BG"
-        ).forEach { (mode, lbl) ->
-            KrazyOutlinedChip(
-                label = lbl,
-                selected = toolbar.appearanceMode == mode,
-                onClick = { onUpdateToolbar { it.copy(appearanceMode = mode) } }
-            )
-        }
+    val displayedTheme = when (themeScope) {
+        ApplyScope.LIBRARY -> ReaderThemeSettings.fromLegacy(toolbar)
+        ApplyScope.READER, ApplyScope.BOTH -> theme
     }
-
-    if (toolbar.appearanceMode == ToolbarAppearanceMode.CUSTOM_PALETTE) {
-        val rawSurface = Color(toolbar.customSurfaceHex)
-        val surfaceColor = if (toolbar.eyeComfortMode) {
-            ContrastAndTexture.softenSurfaceForEyeComfort(rawSurface)
-        } else rawSurface
-        val safeTextColor = ContrastAndTexture.enforceContrastHsl(
-            Color(toolbar.customTextHex),
-            surfaceColor,
-            toolbar.contrastRatio,
-            toolbar.eyeComfortMode
-        )
-        val ratioLabel = ContrastAndTexture.formatContrastRatio(safeTextColor, surfaceColor)
-
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = surfaceColor,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("theme_contrast_badge")
-        ) {
-            Row(
-                modifier = Modifier.padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    "Live Ink Sample",
-                    color = safeTextColor,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    "Contrast $ratioLabel",
-                    color = safeTextColor,
-                    style = MaterialTheme.typography.labelMedium
-                )
-            }
-        }
-
-        Text("Surface", style = MaterialTheme.typography.labelMedium)
-        val surfaceSwatches = listOf(0xFFFFFFFFL, 0xFFF8FAFC, 0xFFEFF6FFL, 0xFF0F172AL, 0xFF0B0F17L)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            surfaceSwatches.forEach { hex ->
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color(hex))
-                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                        .clickable { onUpdateToolbar { it.copy(customSurfaceHex = hex) } }
-                )
-            }
-        }
-
-        Text("Ink & Primary", style = MaterialTheme.typography.labelMedium)
-        val textSwatches = listOf(0xFF0B57D0L, 0xFF1E3A8AL, 0xFF111827L, 0xFF0F766EL, 0xFF90CAF9L, 0xFFFFFFFFL)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            textSwatches.forEach { hex ->
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color(hex))
-                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                        .clickable { onUpdateToolbar { it.copy(customTextHex = hex, customPrimaryHex = hex) } }
-                )
-            }
-        }
-
-        Text("Accent", style = MaterialTheme.typography.labelMedium)
-        val accentSwatches = listOf(0xFF000000L, 0xFF0B57D0L, 0xFF1E293BL, 0xFF0F766EL, 0xFF475569L)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            accentSwatches.forEach { hex ->
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color(hex))
-                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                        .clickable { onUpdateToolbar { it.copy(customAccentHex = hex) } }
-                )
-            }
-        }
-    }
-
+    ThemePaletteControls(
+        theme = displayedTheme,
+        onUpdateTheme = { transform -> onApplyTheme(transform(displayedTheme), themeScope) }
+    )
     HorizontalDivider()
     Text("Page Turn Animation", style = MaterialTheme.typography.titleMedium)
     Row(
