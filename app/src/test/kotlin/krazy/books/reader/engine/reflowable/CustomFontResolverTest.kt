@@ -1,5 +1,6 @@
 package krazy.books.reader.engine.reflowable
 
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -170,6 +171,31 @@ private fun buildStandardCollection(): ByteArray {
 
 class CustomFontResolverTest {
 
+    private val tempFiles = mutableListOf<File>()
+    private val extractedFiles = mutableListOf<File>()
+
+    private fun tempCollection(bytes: ByteArray): File =
+        File.createTempFile("krazy", ".ttc").also {
+            it.writeBytes(bytes)
+            tempFiles.add(it)
+        }
+
+    private fun resolveExtracted(path: String): List<CustomFontFaceSpec> =
+        resolveCustomFontFaces(path).also { faces ->
+            faces.forEach { face ->
+                val file = File(face.sourceUriOrPath)
+                if (file.parentFile?.name == "krazy_fonts") extractedFiles.add(file)
+            }
+        }
+
+    @After
+    fun cleanupTempFonts() {
+        extractedFiles.forEach { runCatching { it.delete() } }
+        tempFiles.forEach { runCatching { it.delete() } }
+        extractedFiles.clear()
+        tempFiles.clear()
+    }
+
     @Test
     fun parseTtcSubFontsReadsWeightsSlantAndNames() {
         val subs = parseTtcSubFonts(buildStandardCollection())
@@ -213,9 +239,8 @@ class CustomFontResolverTest {
     @Test
     fun resolveCustomFontFacesExpandsTargetRolesForCollection() {
         val ttc = buildStandardCollection()
-        val tmp = File.createTempFile("krazy", ".ttc")
-        tmp.writeBytes(ttc)
-        val faces = resolveCustomFontFaces(tmp.absolutePath)
+        val tmp = tempCollection(ttc)
+        val faces = resolveExtracted(tmp.absolutePath)
         assertEquals(5, faces.size)
         assertTrue(faces.any { it.weight == 400 && !it.italic })
         assertTrue(faces.any { it.weight == 700 && !it.italic })
@@ -223,15 +248,13 @@ class CustomFontResolverTest {
         assertTrue(faces.any { it.weight == 400 && it.italic })
         assertTrue(faces.any { it.weight == 700 && it.italic })
         assertEquals(faces.map { it.fontKey }.distinct().size, faces.size)
-        tmp.delete()
     }
 
     @Test
     fun resolveCustomFontFacesExtractsCollectionFacesToStandaloneFiles() {
         val ttc = buildStandardCollection()
-        val tmp = File.createTempFile("krazy", ".ttc")
-        tmp.writeBytes(ttc)
-        val faces = resolveCustomFontFaces(tmp.absolutePath)
+        val tmp = tempCollection(ttc)
+        val faces = resolveExtracted(tmp.absolutePath)
         assertTrue(faces.isNotEmpty())
         for (face in faces) {
             val f = File(face.sourceUriOrPath)
@@ -249,17 +272,14 @@ class CustomFontResolverTest {
         assertEquals(700, parseSingleFontInfo(File(bold.sourceUriOrPath).readBytes())!!.weight)
         val italic = faces.first { it.weight == 400 && it.italic }
         assertTrue(parseSingleFontInfo(File(italic.sourceUriOrPath).readBytes())!!.isItalic)
-        tmp.delete()
     }
 
     @Test
     fun buildMultiFaceCssEmitsPerFaceRulesWithFormatHint() {
         val ttc = buildStandardCollection()
-        val tmp = File.createTempFile("krazy", ".ttc")
-        tmp.writeBytes(ttc)
-        val faces = resolveCustomFontFaces(tmp.absolutePath)
+        val tmp = tempCollection(ttc)
+        val faces = resolveExtracted(tmp.absolutePath)
         val css = buildMultiFaceCss(faces)
-        tmp.delete()
         assertTrue(css.contains("@font-face {"))
         assertTrue(css.contains("font-family: 'KrazyCustomFont';"))
         assertTrue(css.contains("font-weight: 600;"))
@@ -276,13 +296,11 @@ class CustomFontResolverTest {
             buildSubFont("Family", "Regular", "Family Regular", "Family-Regular", 400, false, false),
             buildSubFont("FamilyMono", null, null, null, 400, false, true)
         )
-        val tmp = File.createTempFile("krazy", ".ttc")
-        tmp.writeBytes(ttc)
-        val faces = resolveCustomFontFaces(tmp.absolutePath)
+        val tmp = tempCollection(ttc)
+        val faces = resolveExtracted(tmp.absolutePath)
         assertEquals(1, faces.count { it.isMonospaceOrDuospace })
         val css = buildMultiFaceCss(faces)
         assertTrue(css.contains("font-family: 'KrazyCustomMono';"))
-        tmp.delete()
     }
 
     @Test

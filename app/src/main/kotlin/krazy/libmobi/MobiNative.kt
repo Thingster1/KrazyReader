@@ -53,16 +53,22 @@ class MobiNative private constructor(private var handle: Long) : AutoCloseable {
         }
     )
 
+    @Synchronized
     fun metadata(coverFile: File?): Metadata {
+        val current = handle
+        if (current == 0L) throw IOException("libmobi handle is closed")
         val coverPath = coverFile?.absolutePath
-        return Metadata(nativeMetadata(handle, coverPath))
+        return Metadata(nativeMetadata(current, coverPath))
     }
 
+    @Synchronized
     fun extractParts(dir: File): List<Part> {
+        val current = handle
+        if (current == 0L) throw IOException("libmobi handle is closed")
         if (!dir.exists() && !dir.mkdirs()) {
             throw IOException("cannot create $dir")
         }
-        val rows = nativeExtractParts(handle, dir.absolutePath) ?: return emptyList()
+        val rows = nativeExtractParts(current, dir.absolutePath) ?: return emptyList()
         val parts = ArrayList<Part>(rows.size)
         for (row in rows) {
             if (row == null) continue
@@ -86,6 +92,7 @@ class MobiNative private constructor(private var handle: Long) : AutoCloseable {
         return parts
     }
 
+    @Synchronized
     fun isValid(): Boolean = handle != 0L
 
     @Synchronized

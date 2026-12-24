@@ -19,13 +19,10 @@ import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import com.caverock.androidsvg.SVG
 import com.github.axet.djvulibre.DjvuLibre
+import krazy.books.reader.data.scanner.CoverResolver
 import krazy.books.reader.engine.common.BoundedStreams
-import krazy.books.reader.engine.common.NaturalOrderComparator
-import krazy.books.reader.engine.common.SevenZipArchives
 import krazy.books.reader.engine.reflowable.MobiParser
 import krazy.books.reader.model.BookFormat
-import org.jsoup.Jsoup
-import org.jsoup.parser.Parser
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -33,7 +30,8 @@ import java.security.MessageDigest
 data class BookCoverRequest(
     val uriString: String,
     val format: BookFormat,
-    val cacheKey: String
+    val cacheKey: String,
+    val coverPath: String = ""
 )
 
 /**
@@ -48,7 +46,7 @@ class BookCoverFetcher(
 
     override suspend fun fetch(): FetchResult? {
         val cacheDir = File(context.cacheDir, "cover_cache").apply { mkdirs() }
-        val hashed = sha256(data.cacheKey.ifBlank { data.uriString })
+        val hashed = sha256(data.cacheKey.ifBlank { data.uriString + "#" + data.coverPath })
         val cachedFile = File(cacheDir, "$hashed.jpg")
 
         if (cachedFile.exists() && cachedFile.length() > 100) {
@@ -144,35 +142,9 @@ class BookCoverFetcher(
                     bmp
                 }
             }
-            BookFormat.CBZ, BookFormat.CBR, BookFormat.CBT, BookFormat.CB7, BookFormat.EPUB -> {
-                SevenZipArchives.open(context, uri, context.cacheDir, "cover_").use { zf ->
-                    val images = zf.entries.filter { !it.isDirectory && isImg(it.path) }
-                    val cover = if (format == BookFormat.EPUB) {
-                        images.firstOrNull { it.path.contains("cover", ignoreCase = true) }
-                            ?: images.firstOrNull()
-                    } else {
-                        images.sortedWith(compareBy(NaturalOrderComparator) { it.path }).firstOrNull()
-                    } ?: return@use null
-                    zf.read(cover, 24 * 1024 * 1024).let { decodeSampledBytes(it, targetW, targetH) }
-                }
-            }
-            BookFormat.FB2 -> {
-                resolver.openInputStream(uri)?.use { stream ->
-                    val raw = BoundedStreams.readBoundedBytes(stream, 8 * 1024 * 1024).toString(Charsets.UTF_8)
-                    val doc = Jsoup.parse(raw, "", Parser.xmlParser())
-                    val coverHref = doc.selectFirst("description coverpage image")
-                        ?.attributes()
-                        ?.firstOrNull { it.key.endsWith("href", ignoreCase = true) }
-                        ?.value?.trimStart('#')
-                    val binaryEl = coverHref?.let { id -> doc.selectFirst("binary[id=$id]") }
-                        ?: doc.selectFirst("binary")
-                    val b64 = binaryEl?.text()?.trim()
-                    if (!b64.isNullOrBlank()) {
-                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                        return@use decodeSampledBytes(bytes, targetW, targetH)
-                    }
-                    null
-                }
+            BookFormat.CBZ, BookFormat.CBR, BookFormat.CBT, BookFormat.CB7, BookFormat.EPUB, BookFormat.FB2 -> {
+                val resolved = CoverResolver.resolve(context, uri, format)
+                resolved?.bytes?.let { decodeSampledBytes(it, targetW, targetH) }
             }
             else -> null
         }
@@ -207,6 +179,7 @@ class BookCoverFetcher(
     }
 
     class BookCoverKeyer : Keyer<BookCoverRequest> {
-        override fun key(data: BookCoverRequest, options: Options): String = data.cacheKey.ifBlank { data.uriString }
+        override fun key(data: BookCoverRequest, options: Options): String =
+            data.cacheKey.ifBlank { data.uriString + "#" + data.coverPath }
     }
 }

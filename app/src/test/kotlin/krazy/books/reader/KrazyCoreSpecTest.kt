@@ -49,6 +49,19 @@ class KrazyCoreSpecTest {
     }
 
     @Test
+    fun `txt extension and any text mimetype resolve to the text format`() {
+        assertEquals(BookFormat.TXT, BookFormat.fromExtension("txt"))
+        assertEquals(BookFormat.TXT, BookFormat.fromExtension(".TEXT"))
+        assertEquals(BookFormat.TXT, BookFormat.fromMime("text/plain"))
+        assertEquals(BookFormat.TXT, BookFormat.fromMime("text/x-log; charset=utf-8"))
+        assertEquals(BookFormat.HTML, BookFormat.fromMime("text/html"))
+        assertEquals(BookFormat.MD, BookFormat.fromMime("text/markdown"))
+        assertTrue("txt" in BookFormat.allSupportedExtensions)
+        assertTrue("text" in BookFormat.allSupportedExtensions)
+        assertFalse("json" in BookFormat.allSupportedExtensions)
+    }
+
+    @Test
     fun `natural order comparator sorts comic pages naturally`() {
         val sorted = listOf("page10.jpg", "page2.jpg", "page1.jpg", "page20.jpg")
             .sortedWith(NaturalOrderComparator)

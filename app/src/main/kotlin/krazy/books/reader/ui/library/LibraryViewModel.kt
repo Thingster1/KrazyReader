@@ -8,11 +8,16 @@ import androidx.lifecycle.viewModelScope
 import krazy.books.reader.KrazyApplication
 import krazy.books.reader.data.db.BookEntity
 import krazy.books.reader.data.db.BookShelfCrossRef
+import krazy.books.reader.data.db.BookStatus
 import krazy.books.reader.data.db.BookmarkEntity
 import krazy.books.reader.data.db.FormatCountTuple
+import krazy.books.reader.data.db.MetadataValueCount
 import krazy.books.reader.data.db.ShelfEntity
 import krazy.books.reader.data.db.WatchedFolderEntity
+import krazy.books.reader.data.db.resolvedSeriesNumber
+import krazy.books.reader.data.db.seriesGroupName
 import krazy.books.reader.data.scanner.StorageVolumeEnumerator
+import krazy.books.reader.engine.common.NaturalOrderComparator
 import krazy.books.reader.engine.reflowable.AdaptivePaletteSource
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
 import krazy.books.reader.engine.reflowable.ExtractedPaletteColors
@@ -46,6 +51,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,6 +97,21 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     val formatCounts: StateFlow<List<FormatCountTuple>> = bookDao.observeFormatCounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val shelfValueCounts: StateFlow<Map<MetadataShelfField, List<MetadataValueCount>>> =
+        allBooks.map { books ->
+            val visible = books.filter { !it.isMissing }
+            mapOf(
+                MetadataShelfField.AUTHOR to countValues(visible) { b -> listOf(b.author) },
+                MetadataShelfField.SERIES to countValues(visible) { b -> listOf(b.series) },
+                MetadataShelfField.GENRE to countValues(visible) { b -> listOf(b.genre) },
+                MetadataShelfField.PUBLISHER to countValues(visible) { b -> listOf(b.publisher) },
+                MetadataShelfField.YEAR to countValues(visible) { b -> listOf(b.year) },
+                MetadataShelfField.TAG to countValues(visible) { b ->
+                    b.tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                }
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val shelves = shelfDao.observeAllShelves()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -115,6 +136,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private val _activeShelfLink = MutableStateFlow<ShelfLinkQuery?>(null)
     val activeShelfLink = _activeShelfLink.asStateFlow()
+
+    private val _activeStatusFilter = MutableStateFlow<BookStatus?>(null)
+    val activeStatusFilter = _activeStatusFilter.asStateFlow()
 
     private val _activeCustomShelfId = MutableStateFlow<Long?>(null)
     val activeCustomShelfId = _activeCustomShelfId.asStateFlow()
@@ -173,7 +197,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         debouncedSearch,
         _activeShelfLink,
         _activeGroupDrill,
-        watchedFolders
+        watchedFolders,
+        _activeStatusFilter
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val books = arr[0] as List<BookEntity>
@@ -184,8 +209,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val groupDrill = arr[4] as Pair<String?, String?>?
         @Suppress("UNCHECKED_CAST")
         val folders = arr[5] as List<WatchedFolderEntity>
+        val statusFilter = arr[6] as BookStatus?
 
-        var filtered = books.filter { !it.isMissing }
+        var filtered = books.filter { !it.isMissing }.distinctBy { it.id }
+        if (statusFilter != null) {
+            filtered = filtered.filter { it.status == statusFilter }
+        }
         if (settings.filterFormat != "ALL") {
             filtered = filtered.filter { it.format == settings.filterFormat }
         }
@@ -271,6 +300,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun openShelfLink(link: ShelfLinkQuery?) {
         _activeShelfLink.value = link
+        _activeStatusFilter.value = null
         _activeCustomShelfId.value = null
         _activeGroupDrill.value = null
         _batchLimit.value = 128
@@ -279,8 +309,66 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun selectCustomShelf(shelfId: Long?) {
         _activeCustomShelfId.value = shelfId
         _activeShelfLink.value = null
+        _activeStatusFilter.value = null
         _activeGroupDrill.value = null
         _batchLimit.value = 128
+    }
+
+    fun selectStatusShelf(status: BookStatus?) {
+        _activeStatusFilter.value = status
+        _activeShelfLink.value = null
+        _activeCustomShelfId.value = null
+        _activeGroupDrill.value = null
+        _batchLimit.value = 128
+    }
+
+    fun selectAllBooks() {
+        _activeShelfLink.value = null
+        _activeStatusFilter.value = null
+        _activeCustomShelfId.value = null
+        _activeGroupDrill.value = null
+        _batchLimit.value = 128
+    }
+
+    fun updateBookStatus(bookId: Long, status: BookStatus) {
+        viewModelScope.launch {
+            bookDao.updateBookStatus(bookId, status, manual = true)
+        }
+    }
+
+    fun deleteBook(book: BookEntity) {
+        viewModelScope.launch {
+            companionDao.deleteReadingSessionsForBook(book.id)
+            bookDao.deleteBookById(book.id)
+            _statusMessage.value = "Deleted \"${book.title}\""
+        }
+    }
+
+    fun applyShelfBatchEdit(request: ShelfBatchEditRequest, newValue: String) {
+        viewModelScope.launch {
+            val visibleBooks = allBooks.value.filter { !it.isMissing }
+            val targets = when {
+                request.status != null -> visibleBooks.filter { it.status == request.status }
+                request.field != null && request.oldValue != null ->
+                    visibleBooks.filter { matchesShelfValue(it, request.field, request.oldValue) }
+                request.field != null -> visibleBooks
+                else -> emptyList()
+            }
+            if (targets.isEmpty()) return@launch
+            val now = System.currentTimeMillis()
+            targets.forEach { book ->
+                val updated = when {
+                    request.status != null -> book.copy(
+                        status = runCatching { BookStatus.valueOf(newValue) }.getOrDefault(book.status),
+                        statusManual = true
+                    )
+                    request.field != null -> applyBatchField(book, request.field, request.oldValue, newValue)
+                    else -> book
+                }
+                bookDao.updateBook(updated.copy(timeModified = now))
+            }
+            _statusMessage.value = "Updated ${targets.size} book(s)"
+        }
     }
 
     fun toggleGroupDrill(parentTitle: String?, childTitle: String?) {
@@ -592,6 +680,28 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun createShelfAndAssign(bookId: Long, name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val shelfId = shelfDao.insertShelf(ShelfEntity(name = name.trim()))
+            if (shelfId > 0L) {
+                shelfDao.addBookToShelf(BookShelfCrossRef(bookId, shelfId))
+            }
+        }
+    }
+
+    fun observeShelfIdsForBook(bookId: Long) = shelfDao.observeShelfIdsForBook(bookId)
+
+    fun setBookOnShelf(bookId: Long, shelfId: Long, onShelf: Boolean) {
+        viewModelScope.launch {
+            if (onShelf) {
+                shelfDao.addBookToShelf(BookShelfCrossRef(bookId, shelfId))
+            } else {
+                shelfDao.removeBookFromShelf(bookId, shelfId)
+            }
+        }
+    }
+
     fun assignBookToShelf(bookId: Long, shelfId: Long) {
         viewModelScope.launch {
             shelfDao.addBookToShelf(BookShelfCrossRef(bookId, shelfId))
@@ -716,13 +826,92 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         _statusMessage.value = null
     }
 
+    private fun matchesShelfValue(book: BookEntity, field: MetadataShelfField, value: String): Boolean =
+        when (field) {
+            MetadataShelfField.AUTHOR -> book.author.equals(value, ignoreCase = true)
+            MetadataShelfField.SERIES -> book.series.equals(value, ignoreCase = true)
+            MetadataShelfField.GENRE -> book.genre.equals(value, ignoreCase = true)
+            MetadataShelfField.PUBLISHER -> book.publisher.equals(value, ignoreCase = true)
+            MetadataShelfField.YEAR -> book.year.equals(value, ignoreCase = true)
+            MetadataShelfField.TAG -> book.tagsCsv.split(',').any { it.trim().equals(value, ignoreCase = true) }
+        }
+
+    private fun unknownValueFor(field: MetadataShelfField): String = when (field) {
+        MetadataShelfField.AUTHOR -> "Unknown Author"
+        MetadataShelfField.SERIES -> "Unknown Series"
+        MetadataShelfField.GENRE -> "Unknown Genre"
+        MetadataShelfField.PUBLISHER -> "Unknown Publisher"
+        MetadataShelfField.YEAR -> "Unknown Year"
+        MetadataShelfField.TAG -> "Unknown Tags"
+    }
+
+    private fun applyBatchField(
+        book: BookEntity,
+        field: MetadataShelfField,
+        oldValue: String?,
+        newValue: String
+    ): BookEntity {
+        val value = newValue.trim().ifBlank { unknownValueFor(field) }
+        return when (field) {
+            MetadataShelfField.AUTHOR -> book.copy(author = value)
+            MetadataShelfField.SERIES -> book.copy(series = value)
+            MetadataShelfField.GENRE -> book.copy(genre = value)
+            MetadataShelfField.PUBLISHER -> book.copy(publisher = value)
+            MetadataShelfField.YEAR -> book.copy(year = value)
+            MetadataShelfField.TAG -> {
+                val parts = book.tagsCsv.split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toMutableList()
+                if (oldValue != null) {
+                    val index = parts.indexOfFirst { it.equals(oldValue, ignoreCase = true) }
+                    if (index >= 0) parts[index] = value else parts.add(value)
+                } else if (parts.none { it.equals(value, ignoreCase = true) }) {
+                    parts.add(value)
+                }
+                val deduped = parts.distinctBy { it.lowercase() }
+                book.copy(tagsCsv = deduped.joinToString(", "))
+            }
+        }
+    }
+
+    private fun countValues(
+        books: List<BookEntity>,
+        selector: (BookEntity) -> List<String>
+    ): List<MetadataValueCount> {
+        val counts = linkedMapOf<String, Pair<String, Int>>()
+        books.forEach { book ->
+            selector(book).map { it.trim() }.filter { it.isNotEmpty() }.forEach { raw ->
+                val key = raw.lowercase()
+                val existing = counts[key]
+                counts[key] = if (existing == null) raw to 1 else existing.first to (existing.second + 1)
+            }
+        }
+        return counts.values
+            .map { MetadataValueCount(it.first, it.second) }
+            .sortedWith { a, b -> NaturalOrderComparator.compare(a.value, b.value) }
+    }
+
+    private fun compareSeriesNumbers(a: String, b: String): Int {
+        if (a.isBlank() && b.isBlank()) return 0
+        if (a.isBlank()) return 1
+        if (b.isBlank()) return -1
+        val da = a.toDoubleOrNull()
+        val db = b.toDoubleOrNull()
+        return if (da != null && db != null) da.compareTo(db) else NaturalOrderComparator.compare(a, b)
+    }
+
     private fun sortBooks(list: List<BookEntity>, sortBy: LibrarySortBy): List<BookEntity> = when (sortBy) {
-        LibrarySortBy.TITLE -> list.sortedBy { it.title.lowercase() }
-        LibrarySortBy.AUTHOR -> list.sortedBy { it.author.lowercase() }
-        LibrarySortBy.SERIES -> list.sortedBy { it.series.lowercase() }
-        LibrarySortBy.GENRE -> list.sortedBy { it.genre.lowercase() }
-        LibrarySortBy.YEAR -> list.sortedBy { it.year }
-        LibrarySortBy.PUBLISHER -> list.sortedBy { it.publisher.lowercase() }
+        LibrarySortBy.TITLE -> list.sortedWith { a, b -> NaturalOrderComparator.compare(a.title, b.title) }
+        LibrarySortBy.AUTHOR -> list.sortedWith { a, b -> NaturalOrderComparator.compare(a.author, b.author) }
+        LibrarySortBy.SERIES -> list.sortedWith { a, b ->
+            val seriesCmp = NaturalOrderComparator.compare(a.seriesGroupName(), b.seriesGroupName())
+            if (seriesCmp != 0) seriesCmp
+            else compareSeriesNumbers(a.resolvedSeriesNumber(), b.resolvedSeriesNumber())
+        }
+        LibrarySortBy.GENRE -> list.sortedWith { a, b -> NaturalOrderComparator.compare(a.genre, b.genre) }
+        LibrarySortBy.YEAR -> list.sortedWith { a, b -> NaturalOrderComparator.compare(a.year, b.year) }
+        LibrarySortBy.PUBLISHER -> list.sortedWith { a, b -> NaturalOrderComparator.compare(a.publisher, b.publisher) }
         LibrarySortBy.TIME_MODIFIED -> list.sortedBy { it.timeModified }
         LibrarySortBy.TIME_ADDED_LIBRARY -> list.sortedBy { it.timeAddedLibrary }
         LibrarySortBy.TIME_ADDED_DEVICE -> list.sortedBy { it.timeAddedDevice }
@@ -737,7 +926,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         LibraryGroupBy.TITLE -> book.title.firstOrNull()?.uppercaseChar()?.toString() ?: "#"
         LibraryGroupBy.FOLDER -> resolveFolderGroupLabel(book, folderNames)
         LibraryGroupBy.AUTHOR -> book.author.ifBlank { "Unknown Author" }
-        LibraryGroupBy.SERIES -> book.series.ifBlank { "Standalone" }
+        LibraryGroupBy.SERIES -> book.seriesGroupName()
         LibraryGroupBy.GENRE -> book.genre.ifBlank { "Uncategorized" }
         LibraryGroupBy.YEAR -> book.year.ifBlank { "Unknown Year" }
         LibraryGroupBy.PUBLISHER -> book.publisher.ifBlank { "Unknown Publisher" }
@@ -760,7 +949,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val effectiveChild = if (group1 != LibraryGroupBy.NONE && group2 != LibraryGroupBy.NONE && group2 != group1) group2 else LibraryGroupBy.NONE
 
         val parentMap = books.groupBy { groupKeyFor(it, effectiveParent, folderNames) }
-        val sortedParentKeys = if (ascending) parentMap.keys.sortedBy { it.lowercase() } else parentMap.keys.sortedByDescending { it.lowercase() }
+        val sortedParentKeys = parentMap.keys
+            .sortedWith(NaturalOrderComparator)
+            .let { if (ascending) it else it.reversed() }
 
         return sortedParentKeys.map { pKey ->
             val pBooks = parentMap[pKey].orEmpty()
@@ -769,7 +960,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 listOf(BookChildGroup(null, childSorted))
             } else {
                 val cMap = pBooks.groupBy { groupKeyFor(it, effectiveChild, folderNames) }
-                val sortedChildKeys = if (ascending) cMap.keys.sortedBy { it.lowercase() } else cMap.keys.sortedByDescending { it.lowercase() }
+                val sortedChildKeys = cMap.keys
+                    .sortedWith(NaturalOrderComparator)
+                    .let { if (ascending) it else it.reversed() }
                 sortedChildKeys.map { cKey ->
                     val cBooks = sortBooks(cMap[cKey].orEmpty(), sortBy).let { if (ascending) it else it.reversed() }
                     BookChildGroup(cKey, cBooks)

@@ -4,8 +4,6 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
-import android.view.GestureDetector
-import android.view.MotionEvent
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -20,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +79,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -118,6 +118,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.aspectRatio
 
 
@@ -552,7 +553,9 @@ fun ReflowableViewerSurface(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val density = LocalDensity.current
-    val loadState = remember(host) { ChapterLoadState() }
+
+    var pageBitmap by remember(host) { mutableStateOf<Bitmap?>(null) }
+    var renderSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     var contentReadyVersion by remember(host) { mutableStateOf(-1) }
 
     val surfaceColor = MaterialTheme.colorScheme.surface
@@ -562,7 +565,6 @@ fun ReflowableViewerSurface(
         else -> pageBackground.primaryBgColorHex()
     }
     var wallpaperBmp by remember { mutableStateOf<Bitmap?>(null) }
-
 
     LaunchedEffect(pageBackground) {
         wallpaperBmp = withContext(Dispatchers.IO) {
@@ -584,43 +586,32 @@ fun ReflowableViewerSurface(
         }
     }
 
-    val assetLoader = remember(host) {
-        WebViewAssetLoader.Builder()
-            .addPathHandler(
-                "/book/",
-                WebViewAssetLoader.PathHandler { path -> host.engine?.createAssetPathHandler()?.handle(path) }
-            )
-            .build()
-    }
-
-    val locator by host.locatorFlow.collectAsState()
-
-    // The host's open() already loaded the chapter with the current settings, so the very first
-    // run of this effect must not load it again (that was the double load). Later settings
-    // changes reload the chapter at the current position.
-    var skipInitialReload by remember(host) { mutableStateOf(true) }
     LaunchedEffect(
+        chapterPage.version,
+        chapterPage.pageIndex,
         rflSettings,
-        securitySettings.allowBookJs
+        readerTheme,
+        pageBackground,
+        renderSize
     ) {
-        if (skipInitialReload) {
-            skipInitialReload = false
-            return@LaunchedEffect
+        val size = renderSize
+        if (size.width <= 0 || size.height <= 0) return@LaunchedEffect
+        val rendered = host.renderPageBitmap(size.width, size.height) ?: return@LaunchedEffect
+        pageBitmap = rendered.bitmap
+        host.updateSubPageState(rendered.pageIndex, rendered.totalPages, chapterPage.version)
+        if (host.markChapterReady(chapterPage.version)) {
+            contentReadyVersion = chapterPage.version
         }
-        val current = host.locatorFlow.value
-        host.loadChapter(current.chapterIndex, current.scrollOffsetRatio)
     }
 
-    LaunchedEffect(readerTheme, pageBackground) {
-        host.pushThemeToWebView()
-    }
-
-    DisposableEffect(host, primaryBg, wallpaperBmp, pageBackground.wallpaperMode) {
+    DisposableEffect(host, primaryBg, wallpaperBmp, pageBitmap, pageBackground.wallpaperMode) {
         host.snapshotRequester = {
-            val wv = host.webViewRef
-            if (wv != null && wv.width > 0 && wv.height > 0) {
+            val page = pageBitmap
+            val w = page?.width?.takeIf { it > 0 } ?: renderSize.width
+            val h = page?.height?.takeIf { it > 0 } ?: renderSize.height
+            if (w > 0 && h > 0) {
                 runCatching {
-                    val bmp = Bitmap.createBitmap(wv.width, wv.height, Bitmap.Config.ARGB_8888)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                     val canvas = Canvas(bmp)
                     canvas.drawColor((primaryBg or 0xFF000000L).toInt())
                     wallpaperBmp?.takeIf { !it.isRecycled }?.let { wp ->
@@ -628,11 +619,13 @@ fun ReflowableViewerSurface(
                         wpPaint.alpha = if (pageBackground.wallpaperMode == RflWallpaperMode.ADAPTIVE) 56 else 255
                         canvas.drawBitmap(
                             wp, null,
-                            android.graphics.RectF(0f, 0f, wv.width.toFloat(), wv.height.toFloat()),
+                            android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()),
                             wpPaint
                         )
                     }
-                    wv.draw(canvas)
+                    page?.takeIf { !it.isRecycled }?.let { pb ->
+                        canvas.drawBitmap(pb, null, android.graphics.RectF(0f, 0f, w.toFloat(), h.toFloat()), null)
+                    }
                     bmp
                 }.getOrNull()
             } else null
@@ -665,25 +658,74 @@ fun ReflowableViewerSurface(
         if (effectiveAnim == PageTurnAnimation.NONE) host.clearCurlSnapshot()
     }
 
-    var isSelectionModeActive by remember { mutableStateOf(false) }
     val swipeThresholdPx = with(density) { toolbarSettings.swipeThresholdDp.coerceIn(24f, 160f).dp.toPx() }
     val tapFrac = toolbarSettings.tapZoneWidthFraction.coerceIn(0.15f, 0.40f)
-
     val latestTapTurn = androidx.compose.runtime.rememberUpdatedState(tapToTurnPages)
     val latestSwipeTurn = androidx.compose.runtime.rememberUpdatedState(swipeToTurnPages)
-    val latestTapFrac = androidx.compose.runtime.rememberUpdatedState(tapFrac)
-    val latestSwipeThreshold = androidx.compose.runtime.rememberUpdatedState(swipeThresholdPx)
-    val latestFlingVelocity = androidx.compose.runtime.rememberUpdatedState(toolbarSettings.flingVelocityThreshold)
-    val latestDirection = androidx.compose.runtime.rememberUpdatedState(rflSettings.direction)
-    val latestDisplayMode = androidx.compose.runtime.rememberUpdatedState(rflSettings.displayMode)
     val latestOnLeft = androidx.compose.runtime.rememberUpdatedState(onTapLeft)
     val latestOnCenter = androidx.compose.runtime.rememberUpdatedState(onTapCenter)
     val latestOnRight = androidx.compose.runtime.rememberUpdatedState(onTapRight)
+    val latestExternalLink = androidx.compose.runtime.rememberUpdatedState(onExternalLink)
+    val latestSettings = androidx.compose.runtime.rememberUpdatedState(rflSettings)
+    val latestBackground = androidx.compose.runtime.rememberUpdatedState(pageBackground)
+    val latestTheme = androidx.compose.runtime.rememberUpdatedState(readerTheme)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(primaryBg)),
+            .background(Color(primaryBg))
+            .onSizeChanged { renderSize = it }
+            .pointerInput(host, tapToTurnPages, tapFrac) {
+                detectTapGestures { offset ->
+                    val w = size.width.toFloat()
+                    val h = size.height.toFloat()
+                    if (w <= 0f || h <= 0f) return@detectTapGestures
+                    val px = offset.x.roundToInt().coerceIn(0, (w.roundToInt() - 1).coerceAtLeast(0))
+                    val py = offset.y.roundToInt().coerceIn(0, (h.roundToInt() - 1).coerceAtLeast(0))
+                    val href = host.engine?.linkAt(px, py).orEmpty()
+                    if (href.isNotBlank()) {
+                        if (href.startsWith("http://") || href.startsWith("https://")) {
+                            latestExternalLink.value.invoke(href)
+                        } else {
+                            scope.launch { host.followLink(href) }
+                        }
+                        return@detectTapGestures
+                    }
+                    if (!latestTapTurn.value) {
+                        latestOnCenter.value.invoke()
+                        return@detectTapGestures
+                    }
+                    val fx = offset.x / w
+                    when {
+                        fx < tapFrac -> latestOnLeft.value.invoke()
+                        fx > 1f - tapFrac -> latestOnRight.value.invoke()
+                        else -> latestOnCenter.value.invoke()
+                    }
+                }
+            }
+            .pointerInput(host, swipeToTurnPages, swipeThresholdPx, rflSettings.direction) {
+                var dragTotal = Offset.Zero
+                detectDragGestures(
+                    onDragStart = { dragTotal = Offset.Zero },
+                    onDrag = { change, dragAmount ->
+                        dragTotal += dragAmount
+                        change.consume()
+                    },
+                    onDragEnd = {
+                        if (!latestSwipeTurn.value) return@detectDragGestures
+                        val threshold = swipeThresholdPx
+                        if (abs(dragTotal.x) > threshold && abs(dragTotal.x) > abs(dragTotal.y)) {
+                            if (dragTotal.x < 0f) latestOnRight.value.invoke()
+                            else latestOnLeft.value.invoke()
+                        } else if (abs(dragTotal.y) > threshold &&
+                            latestSettings.value.direction == PageDirection.VERTICAL
+                        ) {
+                            if (dragTotal.y < 0f) latestOnRight.value.invoke()
+                            else latestOnLeft.value.invoke()
+                        }
+                    }
+                )
+            },
         contentAlignment = Alignment.Center
     ) {
         val bgBmp = wallpaperBmp
@@ -692,7 +734,7 @@ fun ReflowableViewerSurface(
                 bitmap = bgBmp.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.FillBounds,
-                alpha = if (pageBackground.wallpaperMode == RflWallpaperMode.ADAPTIVE) 0.22f else 1f,
+                alpha = if (latestBackground.value.wallpaperMode == RflWallpaperMode.ADAPTIVE) 0.22f else 1f,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -713,7 +755,9 @@ fun ReflowableViewerSurface(
                     PageTurnAnimation.NONE, PageTurnAnimation.CURL -> Unit
                     PageTurnAnimation.FADE -> alpha = 0.25f + 0.75f * p
                     PageTurnAnimation.SLIDE -> {
-                        if (rflSettings.displayMode == RflDisplayMode.PAGE || rflSettings.direction == PageDirection.HORIZONTAL) {
+                        if (latestSettings.value.displayMode == RflDisplayMode.PAGE ||
+                            latestSettings.value.direction == PageDirection.HORIZONTAL
+                        ) {
                             translationX = turnDir * (1f - p) * size.width * 0.35f
                         } else {
                             translationY = turnDir * (1f - p) * size.height * 0.25f
@@ -725,205 +769,11 @@ fun ReflowableViewerSurface(
         }
 
         Box(modifier = animatedModifier) {
-            AndroidView(
-                factory = { ctx ->
-                    KrazyWebView(ctx).apply {
-                        setBackgroundColor(AndroidColor.TRANSPARENT)
-                        settings.javaScriptEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        settings.useWideViewPort = meta.isFixedLayoutRfxl
-                        settings.loadWithOverviewMode = meta.isFixedLayoutRfxl
-                        isLongClickable = true
-
-                        // If the WebView is resized after the page was laid out (first layout pass,
-                        // toolbar/inset changes), the columns were built for the wrong height.
-                        // Re-measure so a chapter can never stay stuck at a bogus size.
-                        addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-                            val sizeChanged = (right - left) != (oldRight - oldLeft) ||
-                                (bottom - top) != (oldBottom - oldTop)
-                            if (sizeChanged && right - left > 0 && bottom - top > 0) {
-                                evaluateJavascript("if(window.krazyMeasure){window.krazyMeasure();}", null)
-                            }
-                        }
-
-                        val jsBridge = WebViewJsInterface(
-                            onSelection = { txt ->
-                                host.lastSelectedText = txt
-                                onSelectionChanged(txt)
-                                if (txt.isBlank()) onSelectionRectChanged(null)
-                            },
-                            onLink = { href ->
-                                if (href.startsWith("http://") || href.startsWith("https://")) {
-                                    onExternalLink(href)
-                                } else {
-                                    val chIdx = host.engine?.resolveInternalLinkChapterIndex(href)
-                                    if (chIdx != null) {
-                                        scope.launch { host.loadChapter(chIdx) }
-                                    }
-                                }
-                            },
-                            onSubPageChangedCallback = { pIdx, pTot ->
-                                host.updateSubPageState(pIdx, pTot)
-                            },
-                            onSelectionBounds = { rect ->
-                                onSelectionRectChanged(rect)
-                            },
-                            onThemeRequestCallback = { host.pushThemeToWebView() }
-                        )
-                        addJavascriptInterface(jsBridge, WebViewJsInterface.BRIDGE_NAME)
-
-                        onSelectionActionMode = { active ->
-                            isSelectionModeActive = active
-                            if (!active) {
-                                host.lastSelectedText = ""
-                                onSelectionChanged("")
-                                onSelectionRectChanged(null)
-                            }
-                        }
-                        onPollSelectionText = {
-                            evaluateJavascript("(function(){ var s = window.getSelection(); return s ? s.toString() : ''; })()") { raw ->
-                                val cleaned = raw?.trim()?.removeSurrounding("\"")?.replace("\\n", "\n")?.trim().orEmpty()
-                                if (cleaned.isNotBlank()) {
-                                    host.lastSelectedText = cleaned
-                                    onSelectionChanged(cleaned)
-                                }
-                            }
-                        }
-
-                        val gestureDetector = GestureDetector(
-                            ctx,
-                            object : GestureDetector.SimpleOnGestureListener() {
-                                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                                    if (isSelectionModeActive) return false
-                                    val hit = hitTestResult
-                                    if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                                        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-                                    ) {
-                                        return false
-                                    }
-                                    val w = width.coerceAtLeast(1)
-                                    val xRatio = e.x / w.toFloat()
-                                    val zone = latestTapFrac.value
-                                    when {
-                                        latestTapTurn.value && xRatio < zone -> latestOnLeft.value.invoke()
-                                        latestTapTurn.value && xRatio > (1f - zone) -> latestOnRight.value.invoke()
-                                        else -> latestOnCenter.value.invoke()
-                                    }
-                                    return true
-                                }
-
-                                override fun onFling(
-                                    e1: MotionEvent?,
-                                    e2: MotionEvent,
-                                    velocityX: Float,
-                                    velocityY: Float
-                                ): Boolean {
-                                    if (!latestSwipeTurn.value || isSelectionModeActive || e1 == null) return false
-                                    val dx = e2.x - e1.x
-                                    val dy = e2.y - e1.y
-                                    val distThreshold = latestSwipeThreshold.value
-                                    val minVel = latestFlingVelocity.value
-                                    if (latestDisplayMode.value == RflDisplayMode.PAGE ||
-                                        latestDirection.value == PageDirection.HORIZONTAL
-                                    ) {
-                                        if (abs(dx) > abs(dy) && (abs(dx) > distThreshold || abs(velocityX) > minVel)) {
-                                            if (dx < 0f) latestOnRight.value.invoke() else latestOnLeft.value.invoke()
-                                            return true
-                                        }
-                                    }
-                                    return false
-                                }
-                            }
-                        )
-
-                        setOnTouchListener { _, event ->
-                            gestureDetector.onTouchEvent(event)
-                            false
-                        }
-
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldInterceptRequest(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): WebResourceResponse? {
-                                val u = request?.url ?: return null
-                                return assetLoader.shouldInterceptRequest(u)
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                super.onPageFinished(view, url)
-                                // The start position belongs to the page that was loaded, not to
-                                // shared mutable host state, so a second load can never steal it.
-                                val page = loadState.page ?: return
-                                if (loadState.appliedVersion == page.version) return
-                                loadState.appliedVersion = page.version
-
-                                val atEnd = page.startAtEnd
-                                val prog = page.progress
-                                val anchor = page.anchorId
-                                host.pendingStartAtEnd = false
-                                host.pendingProgress = 0f
-                                host.pendingAnchorId = null
-
-                                val js = buildString {
-                                    append("if(window.krazyMeasure){window.krazyMeasure();}")
-                                    if (atEnd) {
-                                        append("if(window.krazyGoLastSubPage){window.krazyGoLastSubPage();}")
-                                    } else if (!anchor.isNullOrBlank()) {
-                                        val safeAnchor = anchor.replace("\\", "\\\\").replace("'", "\\'")
-                                        append("if(!window.krazyScrollToAnchor || !window.krazyScrollToAnchor('$safeAnchor')){")
-                                        if (prog > 0f) append("if(window.krazyGoToProgress){window.krazyGoToProgress($prog);}")
-                                        append("}")
-                                    } else if (prog > 0f) {
-                                        append("if(window.krazyGoToProgress){window.krazyGoToProgress($prog);}")
-                                    }
-                                }
-                                val targetView = view
-                                if (targetView == null) {
-                                    contentReadyVersion = page.version
-                                } else {
-                                    targetView.evaluateJavascript(js) {
-                                        contentReadyVersion = page.version
-                                    }
-                                }
-                            }
-
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val url = request?.url?.toString() ?: return true
-                                if (url.startsWith("http://") || url.startsWith("https://")) {
-                                    if (!url.startsWith("https://appassets.androidplatform.net/")) {
-                                        BrowserBridge.openExternalUrl(context, url)
-                                    }
-                                }
-                                return true
-                            }
-                        }
-
-                        host.attachWebView(this)
-                    }
-                },
-                onRelease = { wv -> host.detachWebView(wv) },
-                update = { wv ->
-                    wv.settings.javaScriptEnabled = true
-                    val page = chapterPage
-                    // Each published version is loaded exactly once, with its own base URL.
-                    if (page.html.isNotBlank() && loadState.page?.version != page.version) {
-                        loadState.page = page
-                        val baseUrl = page.baseUrl.ifBlank { "https://appassets.androidplatform.net/book/" }
-                        wv.loadDataWithBaseURL(
-                            baseUrl,
-                            page.html,
-                            "text/html",
-                            "UTF-8",
-                            null
-                        )
-                    }
-                },
+            Image(
+                bitmap = pageBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+                    ?: android.graphics.Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize()
             )
         }

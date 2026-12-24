@@ -27,3 +27,5 @@ dependencyResolutionManagement {
 rootProject.name = "Krazy Reader"
 
 include(":app")
+include(":crengine")
+include(":sample")

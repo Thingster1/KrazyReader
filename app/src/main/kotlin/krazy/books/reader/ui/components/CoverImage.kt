@@ -35,11 +35,12 @@ fun CoverImage(
     cacheKey: String,
     contentDescription: String,
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(8.dp)
+    shape: Shape = RoundedCornerShape(8.dp),
+    coverPath: String = ""
 ) {
     val context = LocalContext.current
     val request = ImageRequest.Builder(context)
-        .data(BookCoverRequest(uriString, format, cacheKey))
+        .data(BookCoverRequest(uriString, format, cacheKey, coverPath))
         .size(240, 360)
         .build()
 

@@ -10,7 +10,6 @@ import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
-import org.jsoup.nodes.TextNode
 import org.jsoup.parser.Parser as JsoupXmlParser
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -101,132 +100,7 @@ object FormatConverters {
 
     fun convertFb2(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
         val bytes = BoundedStreams.readUnboundedBytes(input)
-        val doc = Jsoup.parse(ByteArrayInputStream(bytes), null, "", JsoupXmlParser.xmlParser())
-
-        val titleInfo = doc.allElements.firstOrNull { it.localTagName() == "title-info" }
-        val publishInfo = doc.allElements.firstOrNull { it.localTagName() == "publish-info" }
-
-        val title = titleInfo?.allElements?.firstOrNull { it.localTagName() == "book-title" }
-            ?.text()?.trim()?.ifBlank { null } ?: fallbackTitle
-        val genre = titleInfo?.allElements?.firstOrNull { it.localTagName() == "genre" }
-            ?.text()?.trim().orEmpty()
-        val year = (
-            titleInfo?.allElements?.firstOrNull { it.localTagName() == "date" }?.text()?.trim()
-                ?: publishInfo?.allElements?.firstOrNull { it.localTagName() == "year" }?.text()?.trim()
-            )?.let { Regex("\\d{4}").find(it)?.value ?: it.take(4) }.orEmpty()
-        val publisher = publishInfo?.allElements?.firstOrNull { it.localTagName() == "publisher" }
-            ?.text()?.trim().orEmpty()
-
-        val authors = titleInfo?.allElements
-            ?.filter { it.localTagName() == "author" }
-            ?.mapNotNull { authorEl ->
-                val first = authorEl.allElements.firstOrNull { it.localTagName() == "first-name" }?.text()?.trim().orEmpty()
-                val middle = authorEl.allElements.firstOrNull { it.localTagName() == "middle-name" }?.text()?.trim().orEmpty()
-                val last = authorEl.allElements.firstOrNull { it.localTagName() == "last-name" }?.text()?.trim().orEmpty()
-                listOf(first, middle, last).filter { it.isNotBlank() }.joinToString(" ").ifBlank { null }
-            }.orEmpty()
-        val author = authors.joinToString(", ").ifBlank { "Unknown Author" }
-
-        var coverId: String? = null
-        titleInfo?.allElements?.firstOrNull { it.localTagName() == "coverpage" }?.let { cp ->
-            val img = cp.allElements.firstOrNull { it.localTagName() == "image" }
-            coverId = img?.attributes()?.asList()
-                ?.firstOrNull { it.key.endsWith("href", ignoreCase = true) }
-                ?.value?.trimStart('#')
-        }
-
-        val binaries = LinkedHashMap<String, ByteArray>()
-        doc.allElements.filter { it.localTagName() == "binary" }.forEach { bin ->
-            val id = bin.attr("id").trim()
-            if (id.isNotBlank()) {
-                runCatching {
-                    binaries[id] = Base64.decode(bin.text(), Base64.DEFAULT)
-                }
-            }
-        }
-
-        val chapters = mutableListOf<Pair<String, String>>()
-        val bodyEl = doc.allElements.firstOrNull { it.localTagName() == "body" }
-        fun appendFb2Inline(node: org.jsoup.nodes.Node, out: StringBuilder) {
-            when (node) {
-                is TextNode -> out.append(HtmlSplitter.escapeHtml(node.wholeText))
-                is Element -> {
-                    when (val t = node.localTagName()) {
-                        "p" -> {
-                            out.append("<p>")
-                            node.childNodes().forEach { appendFb2Inline(it, out) }
-                            out.append("</p>")
-                        }
-                        "emphasis" -> {
-                            out.append("<em>")
-                            node.childNodes().forEach { appendFb2Inline(it, out) }
-                            out.append("</em>")
-                        }
-                        "strong" -> {
-                            out.append("<strong>")
-                            node.childNodes().forEach { appendFb2Inline(it, out) }
-                            out.append("</strong>")
-                        }
-                        "empty-line" -> out.append("<br/>")
-                        "image" -> {
-                            val href = node.attributes().asList()
-                                .firstOrNull { it.key.endsWith("href", ignoreCase = true) }
-                                ?.value?.trimStart('#')
-                            if (!href.isNullOrBlank()) out.append("<img src=\"$href\" />")
-                        }
-                        "title", "section" -> Unit
-                        else -> node.childNodes().forEach { appendFb2Inline(it, out) }
-                    }
-                }
-            }
-        }
-
-        fun collectSections(parent: Element) {
-            val childSections = parent.children().filter { it.localTagName() == "section" }
-            if (childSections.isEmpty()) {
-                val secTitle = parent.children().firstOrNull { it.localTagName() == "title" }
-                    ?.text()?.trim()?.takeIf { it.isNotBlank() } ?: "Chapter ${chapters.size + 1}"
-                val buf = StringBuilder()
-                parent.children().filter { it.localTagName() != "title" }.forEach { appendFb2Inline(it, buf) }
-                val secHtml = buf.toString()
-                if (secHtml.isNotBlank()) {
-                    val wrapped = HtmlSplitter.wrapHtml(secTitle, "", "<h1>${HtmlSplitter.escapeHtml(secTitle)}</h1>$secHtml")
-                    chapters.addAll(HtmlSplitter.splitHtmlToChapters(wrapped, secTitle, byteThreshold))
-                }
-            } else {
-                val leadTitle = parent.children().firstOrNull { it.localTagName() == "title" }
-                    ?.text()?.trim()?.takeIf { it.isNotBlank() }
-                val leadBuf = StringBuilder()
-                parent.children().filter { it.localTagName() != "title" && it.localTagName() != "section" }
-                    .forEach { appendFb2Inline(it, leadBuf) }
-                if (leadBuf.isNotBlank()) {
-                    val t = leadTitle ?: "Chapter ${chapters.size + 1}"
-                    val wrapped = HtmlSplitter.wrapHtml(t, "", "<h1>${HtmlSplitter.escapeHtml(t)}</h1>$leadBuf")
-                    chapters.addAll(HtmlSplitter.splitHtmlToChapters(wrapped, t, byteThreshold))
-                }
-                childSections.forEach { collectSections(it) }
-            }
-        }
-
-        if (bodyEl != null) {
-            collectSections(bodyEl)
-        }
-
-        val meta = BookMetadata(
-            title = title,
-            author = author,
-            genre = genre,
-            publisher = publisher,
-            year = year,
-            format = BookFormat.FB2,
-            totalChapters = chapters.size.coerceAtLeast(1)
-        )
-        return ConvertedBook(
-            metadata = meta,
-            chapters = chapters.ifEmpty { listOf(title to HtmlSplitter.wrapHtml(title, "", "<p>Empty FB2 document.</p>")) },
-            resources = binaries,
-            coverKey = coverId
-        )
+        return Fb2Parser.convert(bytes, fallbackTitle, byteThreshold)
     }
 
     fun convertDocx(
@@ -431,6 +305,30 @@ object FormatConverters {
         val chapters = HtmlSplitter.splitHtmlToChapters(wrapped, fallbackTitle, byteThreshold)
         val firstH1 = chapters.firstOrNull()?.first ?: fallbackTitle
         return ConvertedBook(BookMetadata(title = firstH1, format = BookFormat.MD, totalChapters = chapters.size), chapters)
+    }
+
+    fun convertText(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {
+        val raw = BoundedStreams.readUnboundedBytes(input)
+            .toString(Charsets.UTF_8)
+            .removePrefix("\uFEFF")
+        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val paragraphs = normalized
+            .split(Regex("\\n\\s*\\n"))
+            .map { block ->
+                block.lines()
+                    .map { HtmlSplitter.escapeHtml(it.trim()) }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("<br/>")
+            }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n") { "<p>$it</p>" }
+        val body = paragraphs.ifEmpty { "<p>${HtmlSplitter.escapeHtml(fallbackTitle)}</p>" }
+        val wrapped = HtmlSplitter.wrapHtml(fallbackTitle, "", body)
+        val chapters = HtmlSplitter.splitHtmlToChapters(wrapped, fallbackTitle, byteThreshold)
+        return ConvertedBook(
+            BookMetadata(title = fallbackTitle, format = BookFormat.TXT, totalChapters = chapters.size),
+            chapters
+        )
     }
 
     fun convertCsv(input: InputStream, fallbackTitle: String, byteThreshold: Int): ConvertedBook {

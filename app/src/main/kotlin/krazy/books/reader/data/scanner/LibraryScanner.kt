@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Process
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import krazy.books.reader.data.db.BookDao
 import krazy.books.reader.data.db.BookEntity
@@ -31,29 +32,31 @@ class LibraryScanner(
     suspend fun importSingleBook(uri: Uri, takePermission: Boolean = true): BookEntity? =
         withContext(Dispatchers.IO) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-            if (takePermission && uri.scheme == "content") {
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
+            runCatching {
+                if (takePermission && uri.scheme == "content") {
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
                 }
-            }
-            val existing = bookDao.getBookByUri(uri.toString())
-            if (existing != null) {
-                if (existing.isMissing) bookDao.setBookMissing(existing.id, false)
-                return@withContext existing
-            }
-            val fileOverride = if (uri.scheme == "file" && uri.path != null) File(uri.path!!) else null
-            val entity = extractBookEntity(
-                uri = uri,
-                parentFolderUri = "",
-                fileNameOverride = fileOverride?.name,
-                sizeOverride = fileOverride?.length(),
-                modifiedOverride = fileOverride?.lastModified()
-            ) ?: return@withContext null
-            val id = bookDao.insertBook(entity)
-            if (id > 0) entity.copy(id = id) else bookDao.getBookByUri(uri.toString())
+                val existing = bookDao.getBookByUri(uri.toString())
+                if (existing != null) {
+                    if (existing.isMissing) bookDao.setBookMissing(existing.id, false)
+                    return@runCatching existing
+                }
+                val fileOverride = if (uri.scheme == "file" && uri.path != null) File(uri.path!!) else null
+                val entity = extractBookEntity(
+                    uri = uri,
+                    parentFolderUri = "",
+                    fileNameOverride = fileOverride?.name,
+                    sizeOverride = fileOverride?.length(),
+                    modifiedOverride = fileOverride?.lastModified()
+                ) ?: return@runCatching null
+                val id = bookDao.insertBook(entity)
+                if (id > 0) entity.copy(id = id) else bookDao.getBookByUri(uri.toString())
+            }.getOrNull()
         }
 
     suspend fun addAndScanWatchedFolder(folderUri: Uri): ScanSummary = withContext(Dispatchers.IO) {
@@ -66,15 +69,17 @@ class LibraryScanner(
                 )
             }
         }
-        val displayName = resolveFolderDisplayName(folderUri)
-        folderWatcherDao.upsertFolder(
-            WatchedFolderEntity(
-                uriString = folderUri.toString(),
-                displayName = displayName,
-                lastScannedAt = System.currentTimeMillis(),
-                bookCount = 0
+        val displayName = runCatching { resolveFolderDisplayName(folderUri) }.getOrNull() ?: "Watched Folder"
+        runCatching {
+            folderWatcherDao.upsertFolder(
+                WatchedFolderEntity(
+                    uriString = folderUri.toString(),
+                    displayName = displayName,
+                    lastScannedAt = System.currentTimeMillis(),
+                    bookCount = 0
+                )
             )
-        )
+        }
         scanFolders(listOf(folderUri.toString()))
     }
 
@@ -84,7 +89,9 @@ class LibraryScanner(
     }
 
     suspend fun scanAllWatchedFolders(): ScanSummary = withContext(Dispatchers.IO) {
-        val folders = folderWatcherDao.getAllFoldersSnapshot().map { it.uriString }
+        val folders = runCatching {
+            folderWatcherDao.getAllFoldersSnapshot().map { it.uriString }
+        }.getOrDefault(emptyList())
         scanFolders(folders)
     }
 
@@ -92,13 +99,36 @@ class LibraryScanner(
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         var added = 0
         for (folderStr in folderUris) {
-            val folderUri = runCatching { Uri.parse(folderStr) }.getOrNull() ?: continue
-            var folderBookCount = 0
+            try {
+                added += scanSingleFolder(folderStr)
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+            }
+        }
 
-            if (folderUri.scheme == "file" || folderUri.scheme == null) {
-                val rootDir = File(folderUri.path ?: folderStr)
-                if (!rootDir.exists() || !rootDir.isDirectory) continue
-                walkLocalDirectory(rootDir) { file ->
+        if (added > 0) {
+            runCatching {
+                AppPermissions.notifyScanComplete(
+                    context = context,
+                    addedCount = added,
+                    folderCount = folderUris.size
+                )
+            }
+        }
+        val missing = runCatching { detectMissingFiles() }.getOrDefault(emptyList())
+        ScanSummary(addedCount = added, missingBooks = missing)
+    }
+
+    private suspend fun scanSingleFolder(folderStr: String): Int {
+        val folderUri = runCatching { Uri.parse(folderStr) }.getOrNull() ?: return 0
+        var added = 0
+        var folderBookCount = 0
+
+        if (folderUri.scheme == "file" || folderUri.scheme == null) {
+            val rootDir = File(folderUri.path ?: folderStr)
+            if (!rootDir.exists() || !rootDir.isDirectory) return 0
+            walkLocalDirectory(rootDir) { file ->
+                runCatching {
                     val fileUri = Uri.fromFile(file)
                     val uriStr = fileUri.toString()
                     val existing = bookDao.getBookByUri(uriStr)
@@ -120,6 +150,8 @@ class LibraryScanner(
                         folderBookCount++
                     }
                 }
+            }
+            runCatching {
                 folderWatcherDao.upsertFolder(
                     WatchedFolderEntity(
                         uriString = folderStr,
@@ -128,9 +160,11 @@ class LibraryScanner(
                         bookCount = folderBookCount
                     )
                 )
-            } else {
-                val root = DocumentFile.fromTreeUri(context, folderUri) ?: continue
-                walkDocumentTree(root) { file ->
+            }
+        } else {
+            val root = runCatching { DocumentFile.fromTreeUri(context, folderUri) }.getOrNull() ?: return 0
+            walkDocumentTree(root) { file ->
+                runCatching {
                     val uriStr = file.uri.toString()
                     val existing = bookDao.getBookByUri(uriStr)
                     if (existing == null) {
@@ -151,6 +185,8 @@ class LibraryScanner(
                         folderBookCount++
                     }
                 }
+            }
+            runCatching {
                 folderWatcherDao.upsertFolder(
                     WatchedFolderEntity(
                         uriString = folderStr,
@@ -161,16 +197,7 @@ class LibraryScanner(
                 )
             }
         }
-
-        if (added > 0) {
-            AppPermissions.notifyScanComplete(
-                context = context,
-                addedCount = added,
-                folderCount = folderUris.size
-            )
-        }
-        val missing = detectMissingFiles()
-        ScanSummary(addedCount = added, missingBooks = missing)
+        return added
     }
 
     suspend fun detectMissingFiles(): List<BookEntity> = withContext(Dispatchers.IO) {
@@ -196,8 +223,8 @@ class LibraryScanner(
             return if (canonical.endsWith("/emulated/0")) "0 (Device Storage)"
             else f.name.ifBlank { canonical }
         }
-        val docTree = DocumentFile.fromTreeUri(context, folderUri)
-        return docTree?.name ?: folderUri.lastPathSegment ?: "Watched Folder"
+        val docTree = runCatching { DocumentFile.fromTreeUri(context, folderUri) }.getOrNull()
+        return runCatching { docTree?.name }.getOrNull() ?: folderUri.lastPathSegment ?: "Watched Folder"
     }
 
     private fun checkUriAccessible(uri: Uri): Boolean {
@@ -210,33 +237,68 @@ class LibraryScanner(
         }.getOrDefault(false)
     }
 
-    private suspend fun walkLocalDirectory(dir: File, onFile: suspend (File) -> Unit) {
-        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
-        for (child in children) {
-            if (child.name.startsWith(".")) continue
-            if (child.isDirectory) {
-                walkLocalDirectory(child, onFile)
-            } else if (child.isFile) {
-                val ext = child.extension.lowercase()
-                if (ext in BookFormat.allSupportedExtensions && ext != "m3u" && ext != "m3u8") {
-                    onFile(child)
+    private suspend fun walkLocalDirectory(root: File, onFile: suspend (File) -> Unit) {
+        val pending = ArrayDeque<File>()
+        val visited = HashSet<String>()
+        pending.add(root)
+        var inspected = 0
+        while (pending.isNotEmpty() && inspected++ < MAX_WALK_ENTRIES) {
+            val dir = pending.removeFirst()
+            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (!visited.add(key)) continue
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            for (child in children) {
+                runCatching {
+                    if (child.name.startsWith(".")) return@runCatching
+                    if (child.isDirectory) {
+                        pending.add(child)
+                    } else if (child.isFile) {
+                        if (isSupportedFile(child.name)) {
+                            runCatching { onFile(child) }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private suspend fun walkDocumentTree(dir: DocumentFile, onFile: suspend (DocumentFile) -> Unit) {
-        val children = runCatching { dir.listFiles() }.getOrNull() ?: return
-        for (child in children) {
-            if (child.isDirectory) {
-                walkDocumentTree(child, onFile)
-            } else if (child.isFile) {
-                val ext = child.name?.substringAfterLast('.', "")?.lowercase().orEmpty()
-                if (ext in BookFormat.allSupportedExtensions && ext != "m3u" && ext != "m3u8") {
-                    onFile(child)
+    private suspend fun walkDocumentTree(root: DocumentFile, onFile: suspend (DocumentFile) -> Unit) {
+        val pending = ArrayDeque<DocumentFile>()
+        val visited = HashSet<String>()
+        pending.add(root)
+        var inspected = 0
+        while (pending.isNotEmpty() && inspected++ < MAX_WALK_ENTRIES) {
+            val dir = pending.removeFirst()
+            val key = runCatching { dir.uri.toString() }.getOrNull()
+            if (key != null && !visited.add(key)) continue
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            for (child in children) {
+                runCatching {
+                    if (child.isDirectory) {
+                        pending.add(child)
+                    } else if (child.isFile) {
+                        if (isSupportedFile(child.name)) {
+                            runCatching { onFile(child) }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun isSupportedFile(name: String?): Boolean {
+        val ext = name?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        if (ext == "m3u" || ext == "m3u8") return false
+        return ext in BookFormat.allSupportedExtensions
+    }
+
+    private fun resolveMimeType(fileName: String?, uri: Uri): String? {
+        val ext = fileName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+        if (ext.isNotBlank()) {
+            runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }
+                .getOrNull()?.let { return it }
+        }
+        return runCatching { context.contentResolver.getType(uri) }.getOrNull()
     }
 
     private fun extractBookEntity(
@@ -248,12 +310,28 @@ class LibraryScanner(
     ): BookEntity? {
         val resolver = context.contentResolver
         val fileName = fileNameOverride ?: FormatSniffer.resolveDisplayName(resolver, uri) ?: "Book"
-        val format = FormatSniffer.sniff(resolver, uri, displayNameOverride = fileName) ?: return null
+        val format = runCatching {
+            FormatSniffer.sniff(
+                resolver = resolver,
+                uri = uri,
+                explicitMime = resolveMimeType(fileName, uri),
+                displayNameOverride = fileName
+            )
+        }.getOrNull() ?: return null
 
         val sizeBytes = sizeOverride ?: querySizeBytes(uri)
         val now = System.currentTimeMillis()
         val fallbackTitle = fileName.substringBeforeLast('.').ifBlank { fileName }
-        val extracted = LibraryMetadataExtractor.extract(context, uri, format, fallbackTitle)
+        val extracted = runCatching {
+            LibraryMetadataExtractor.extract(context, uri, format, fallbackTitle)
+        }.getOrElse {
+            ExtractedLibraryMetadata(title = fallbackTitle)
+        }
+        val resolvedCover = runCatching {
+            CoverResolver.resolveReference(context, uri, format)
+        }.getOrNull()
+        val coverPath = resolvedCover?.entryPath?.takeIf { it.isNotBlank() } ?: extracted.coverPath
+        val coverCacheKey = "${uri}|${format.name}|$coverPath"
 
         return BookEntity(
             uriString = uri.toString(),
@@ -262,13 +340,18 @@ class LibraryScanner(
             title = extracted.title,
             author = extracted.author,
             series = extracted.series,
+            seriesNumber = extracted.seriesNumber,
             genre = extracted.genre,
             publisher = extracted.publisher,
             year = extracted.year,
             tagsCsv = extracted.tagsCsv,
+            description = extracted.description,
             format = format.name,
+            status = krazy.books.reader.data.db.BookStatus.TO_BE_READ,
+            statusManual = false,
             fileSizeBytes = sizeBytes,
-            coverCacheKey = "${uri}_${format.name}",
+            coverCacheKey = coverCacheKey,
+            coverPath = coverPath,
             totalPages = extracted.totalPages,
             totalChapters = extracted.totalChapters,
             timeModified = modifiedOverride?.takeIf { it > 0 } ?: now,
@@ -286,5 +369,9 @@ class LibraryScanner(
                 if (c.moveToFirst()) c.getLong(0) else 0L
             } ?: 0L
         }.getOrDefault(0L)
+    }
+
+    private companion object {
+        const val MAX_WALK_ENTRIES = 200_000
     }
 }

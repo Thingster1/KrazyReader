@@ -2,9 +2,11 @@ package krazy.books.reader.ui.reader.viewers
 
 
 import android.graphics.Bitmap
-import android.graphics.Matrix
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Canvas as AndroidCanvas
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -14,48 +16,48 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
 
-internal fun effectiveTurnDurationMs(durationMs: Int): Int = durationMs.coerceIn(180, 900)
+
+
+internal fun effectiveTurnDurationMs(durationMs: Int): Int = durationMs.coerceIn(320, 1000)
+
+
 
 
 internal fun effectiveTurnMeshPoints(meshPoints: Int): Int = meshPoints.coerceIn(128, 256)
 
 
-private val TurnEasing = CubicBezierEasing(0.40f, 0f, 0.20f, 1f)
-private const val CURL_RADIUS = 0.11f          // fraction of page width
+
+
+private val TurnEasing = CubicBezierEasing(0.35f, 0f, 0.25f, 1f)
+private const val CURL_RADIUS = 0.10f // fraction of page width
 private val PI_F = PI.toFloat()
 private val HALF_PI = (PI / 2.0).toFloat()
 
 
-private class Prepared(val bitmap: Bitmap, val mirrored: Boolean)
 
 
 /**
- * Cylinder page curl drawn with Canvas.drawBitmapMesh. Always computed as a "next" turn
- * (curl from the right edge). A "prev" turn draws a horizontally mirrored copy of the
- * snapshot under a mirrored canvas, so the curled flap is always drawn last (on top).
- *
- * Kept under the old name so no call site changes.
+ * Head-on cylinder page curl, drawn strip by strip on a plain canvas.
+ * No vertical scaling: the fold reads through shading, shadows and the paper back.
+ * Name kept so no call site changes.
  */
 @Composable
 fun PageTurnWrinkleGLView(
@@ -86,6 +88,21 @@ fun PageTurnWrinkleGLView(
 }
 
 
+
+
+private class CurlScratch(cols: Int) {
+    val xs = FloatArray(cols + 1)
+    val th = FloatArray(cols + 1)
+    val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    val fill = Paint()
+    val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    val src = Rect()
+    val dst = RectF()
+}
+
+
+
+
 @Composable
 private fun PageCurl(
     page: Bitmap,
@@ -99,39 +116,22 @@ private fun PageCurl(
     onFinished: (Bitmap) -> Unit,
     modifier: Modifier
 ) {
-    val dir = if (direction < 0) -1 else 1
+    val flip = direction < 0
     val duration = effectiveTurnDurationMs(durationMs)
-    val cols = effectiveTurnMeshPoints(meshPoints) / 2
+    val cols = (effectiveTurnMeshPoints(meshPoints) / 3).coerceIn(48, 80)
     val finish by rememberUpdatedState(onFinished)
-    val finished = remember(page, epoch, dir) { BooleanArray(1) }
+    val finished = remember(page, epoch, flip) { BooleanArray(1) }
+    val progress = remember(page, epoch, flip) { Animatable(0f) }
+    val scratch = remember(cols) { CurlScratch(cols) }
 
 
-    var prepared by remember(page, dir) {
-        mutableStateOf<Prepared?>(if (dir > 0) Prepared(page, false) else null)
-    }
-    val progress = remember(page, epoch, dir) { Animatable(0f) }
 
 
-    // Backward turn: build the mirrored copy off the main thread. The static snapshot is
-    // already on screen meanwhile, so nothing flashes.
-    LaunchedEffect(page, dir) {
-        if (dir > 0) return@LaunchedEffect
-        val mirrored = withContext(Dispatchers.Default) { mirrorHorizontally(page) }
-        if (mirrored != null) {
-            prepared = Prepared(mirrored, true)
-        } else if (!finished[0]) {
-            finished[0] = true
-            finish(page)
-        }
-    }
-
-
-    val ready = prepared != null && start
-    LaunchedEffect(page, epoch, dir, ready) {
+    LaunchedEffect(page, epoch, flip, start) {
         progress.snapTo(0f)
-        if (!ready) return@LaunchedEffect
-        // Let the live page underneath paint before the flap starts revealing it.
-        repeat(3) { androidx.compose.runtime.withFrameNanos { } }
+        if (!start) return@LaunchedEffect
+        // Let the live page paint underneath before the flap starts revealing it.
+        repeat(3) { withFrameNanos { } }
         progress.animateTo(1f, tween(duration, easing = TurnEasing))
         if (!finished[0]) {
             finished[0] = true
@@ -140,8 +140,10 @@ private fun PageCurl(
     }
 
 
+
+
     // Never leave the snapshot covering the reader.
-    LaunchedEffect(page, epoch, dir) {
+    LaunchedEffect(page, epoch, flip) {
         delay(duration + 1500L)
         if (!finished[0]) {
             finished[0] = true
@@ -150,165 +152,247 @@ private fun PageCurl(
     }
 
 
-    val geo = remember(cols) { CurlGeometry(cols) }
-    val paint = remember {
-        Paint().apply {
-            isFilterBitmap = true
-            isAntiAlias = true
-        }
-    }
-    val backR = ((tint.red + 0.96f) / 2f) * 0.97f
-    val backG = ((tint.green + 0.94f) / 2f) * 0.97f
-    val backB = ((tint.blue + 0.90f) / 2f) * 0.97f
 
 
     Canvas(modifier = modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
+        if (page.isRecycled) return@Canvas
         val p = progress.value
-        val prep = prepared
-        val bmp = prep?.bitmap ?: page
-        val flip = prep?.mirrored == true
-        if (bmp.isRecycled) return@Canvas
-
-
-        geo.update(w, h, p, wrinkle, backR, backG, backB)
-
-
-        withTransform({ if (flip) scale(-1f, 1f, Offset(w / 2f, h / 2f)) }) {
-            drawIntoCanvas { c ->
-                c.nativeCanvas.drawBitmapMesh(bmp, cols, 1, geo.verts, 0, geo.colors, 0, paint)
-            }
-
-
-            val k = (p / 0.10f).coerceIn(0f, 1f) * (1f - (p - 0.80f) / 0.20f).coerceIn(0f, 1f)
-            if (k > 0f) {
-                // Shadow cast onto the page being revealed.
-                val rx = geo.flapRight * w
-                if (rx < w) {
-                    val sw = w * 0.16f
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.34f * k),
-                                Color.Black.copy(alpha = 0.10f * k),
-                                Color.Transparent
-                            ),
-                            startX = rx,
-                            endX = rx + sw
-                        ),
-                        topLeft = Offset(rx, 0f),
-                        size = Size(w - rx, h)
-                    )
-                }
-                // Shadow of the flap on the flat page it lies over.
-                val lx = geo.flapLeft * w
-                if (lx > 0f) {
-                    val sw = w * 0.07f
-                    drawRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.22f * k),
-                                Color.Transparent
-                            ),
-                            startX = lx,
-                            endX = lx - sw
-                        ),
-                        topLeft = Offset(0f, 0f),
-                        size = Size(lx, h)
-                    )
-                }
-            }
+        drawIntoCanvas { c ->
+            drawCurl(
+                nc = c.nativeCanvas,
+                bmp = page,
+                w = size.width,
+                h = size.height,
+                p = p,
+                flip = flip,
+                wrinkle = wrinkle,
+                tr = tint.red,
+                tg = tint.green,
+                tb = tint.blue,
+                cols = cols,
+                s = scratch
+            )
         }
     }
 }
 
 
-private class CurlGeometry(private val cols: Int) {
-    val verts = FloatArray((cols + 1) * 4)
-    val colors = IntArray((cols + 1) * 2)
-    var flapRight = 1f   // rightmost x of the lifted flap, fraction of width
-    var flapLeft = 1f    // leftmost x of the lifted flap, fraction of width
 
 
-    fun update(
-        w: Float,
-        h: Float,
-        p: Float,
-        wrinkle: Boolean,
-        backR: Float,
-        backG: Float,
-        backB: Float
-    ) {
-        val r = CURL_RADIUS
-        val foldU = 1f - p * 1.25f
-        val halfH = h / 2f
-        var right = foldU
-        var left = foldU
-        val bottomRow = cols + 1
-        val wrinkleAmp = if (wrinkle) 0.035f * sin(p * PI_F) else 0f
+private fun argb(a: Float, r: Float, g: Float, b: Float): Int =
+    android.graphics.Color.argb(
+        (a.coerceIn(0f, 1f) * 255f).toInt(),
+        (r.coerceIn(0f, 1f) * 255f).toInt(),
+        (g.coerceIn(0f, 1f) * 255f).toInt(),
+        (b.coerceIn(0f, 1f) * 255f).toInt()
+    )
+
+
+
+
+private fun drawSlice(
+    nc: AndroidCanvas,
+    bmp: Bitmap,
+    s: CurlScratch,
+    srcL: Float,
+    srcR: Float,
+    dl: Float,
+    dr: Float,
+    h: Float,
+    flipped: Boolean
+) {
+    val bw = bmp.width
+    val sl = (srcL * bw).toInt().coerceIn(0, bw - 1)
+    val sr = (srcR * bw).toInt().coerceIn(sl + 1, bw)
+    s.src.set(sl, 0, sr, bmp.height)
+    s.dst.set(dl, 0f, dr, h)
+    if (flipped) {
+        nc.save()
+        nc.scale(-1f, 1f, (dl + dr) / 2f, 0f)
+        nc.drawBitmap(bmp, s.src, s.dst, s.bmpPaint)
+        nc.restore()
+    } else {
+        nc.drawBitmap(bmp, s.src, s.dst, s.bmpPaint)
+    }
+}
+
+
+
+
+private fun drawCurl(
+    nc: AndroidCanvas,
+    bmp: Bitmap,
+    w: Float,
+    h: Float,
+    p: Float,
+    flip: Boolean,
+    wrinkle: Boolean,
+    tr: Float,
+    tg: Float,
+    tb: Float,
+    cols: Int,
+    s: CurlScratch
+) {
+    if (w <= 0f || h <= 0f) return
+    val r = CURL_RADIUS
+    val foldU = 1f - p * 1.25f
+    val foldX = foldU * w
+    val k = min(1f, p / 0.08f) * min(1f, (1f - p) / 0.18f)
+
+
+
+
+    nc.save()
+    if (flip) nc.scale(-1f, 1f, w / 2f, 0f)
+
+
+
+
+    // 1. Flat part of the old page, left of the fold.
+    if (foldX > 0f) {
+        nc.save()
+        nc.clipRect(0f, 0f, min(foldX, w), h)
+        drawSlice(nc, bmp, s, 0f, 1f, 0f, w, h, flip)
+        nc.restore()
+    }
+
+
+
+
+    val uStart = max(foldU, 0f)
+    if (uStart < 1f) {
+        val du = (1f - uStart) / cols
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+
+
 
 
         for (i in 0..cols) {
-            val u = i.toFloat() / cols
+            val u = uStart + i * du
             val dist = u - foldU
-            var x = u
-            var z = 0f
-            var th = 0f
-            if (dist > 0f) {
-                val arc = dist / r
-                if (arc <= PI_F) {
-                    th = arc
-                    x = foldU + r * sin(th)
-                    z = r * (1f - cos(th))
-                } else {
-                    th = PI_F
-                    x = foldU - (dist - PI_F * r)
-                    z = 2f * r
-                }
-                if (x > right) right = x
-                if (x < left) left = x
+            val arc = dist / r
+            val x: Float
+            val th: Float
+            if (arc <= PI_F) {
+                th = arc
+                x = foldU + r * sin(th)
+            } else {
+                th = PI_F
+                x = foldU - (dist - PI_F * r)
             }
-
-
-            var shade = 1f
-            var back = false
-            if (th > 0f) {
-                back = th > HALF_PI
-                val facing = if (back) -1f else 1f
-                val dot = facing * (-sin(th) * -0.4f + cos(th) * 0.9f)
-                shade = 0.68f + 0.32f * (dot / 0.9f).coerceIn(0f, 1f)
-                shade += wrinkleAmp * sin(i * 1.3f + p * 9f)
-            }
-            val cr = (shade * (if (back) backR else 1f)).coerceIn(0f, 1f)
-            val cg = (shade * (if (back) backG else 1f)).coerceIn(0f, 1f)
-            val cb = (shade * (if (back) backB else 1f)).coerceIn(0f, 1f)
-            val argb = (0xFF shl 24) or
-                ((cr * 255f).toInt() shl 16) or
-                ((cg * 255f).toInt() shl 8) or
-                (cb * 255f).toInt()
-            colors[i] = argb
-            colors[bottomRow + i] = argb
-
-
-            val s = 1f + z * 0.35f           // lifted paper looks closer
-            val px = x * w
-            verts[i * 2] = px
-            verts[i * 2 + 1] = halfH * (1f - s)
-            verts[(bottomRow + i) * 2] = px
-            verts[(bottomRow + i) * 2 + 1] = halfH * (1f + s)
+            s.xs[i] = x
+            s.th[i] = th
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
         }
-        flapRight = right
-        flapLeft = left
+        val minPx = minX * w
+        val maxPx = maxX * w
+
+
+
+
+        // 2. Shadow the lifted flap throws on the flat page beneath it.
+        if (k > 0f && minPx > 0f) {
+            val sw = w * 0.06f
+            s.fill.shader = LinearGradient(
+                minPx, 0f, minPx - sw, 0f,
+                argb(0.26f * k, 0f, 0f, 0f), 0,
+                Shader.TileMode.CLAMP
+            )
+            nc.drawRect(max(0f, minPx - sw), 0f, minPx, h, s.fill)
+            s.fill.shader = null
+        }
+
+
+
+
+        // 3. Shadow cast onto the page being revealed (right of the curl).
+        if (k > 0f && maxPx < w) {
+            val sw = w * 0.15f
+            s.fill.shader = LinearGradient(
+                maxPx, 0f, maxPx + sw, 0f,
+                intArrayOf(argb(0.38f * k, 0f, 0f, 0f), argb(0.10f * k, 0f, 0f, 0f), 0),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            nc.drawRect(maxPx, 0f, w, h, s.fill)
+            s.fill.shader = null
+        }
+
+
+
+
+        // 4. The flap itself, strip by strip, in increasing u so later strips sit on top.
+        val pr = (tr + 0.96f) / 2f * 0.97f
+        val pg = (tg + 0.94f) / 2f * 0.97f
+        val pb = (tb + 0.90f) / 2f * 0.97f
+        for (i in 0 until cols) {
+            val x0 = s.xs[i] * w
+            val x1 = s.xs[i + 1] * w
+            val dl = floor(min(x0, x1))
+            val dr = ceil(max(x0, x1))
+            if (dr - dl < 0.3f) continue
+            if (dr < -2f || dl > w + 2f) continue
+
+
+
+
+            val thm = (s.th[i] + s.th[i + 1]) * 0.5f
+            val back = thm > HALF_PI
+            val u0 = uStart + i * du
+            val u1 = u0 + du
+            val drawFlipped = back != flip
+            val sl = if (flip) 1f - u1 else u0
+            val sr = if (flip) 1f - u0 else u1
+
+
+
+
+            drawSlice(nc, bmp, s, sl, sr, dl, dr, h, drawFlipped)
+
+
+
+
+            val wob = if (wrinkle && thm > 0.05f) 0.05f * sin(i * 1.7f + p * 8f) else 0f
+            if (back) {
+                // Paper back: mostly paper colour, faint ghost of the print showing through.
+                s.fill.color = argb(0.80f, pr, pg, pb)
+                nc.drawRect(dl, 0f, dr, h, s.fill)
+                val dark = 0.07f + 0.30f * sin(thm) + wob
+                s.fill.color = argb(dark, 0f, 0f, 0f)
+                nc.drawRect(dl, 0f, dr, h, s.fill)
+            } else if (thm > 0.02f) {
+                val dark = 0.30f * sin(thm) + wob
+                s.fill.color = argb(dark, 0f, 0f, 0f)
+                nc.drawRect(dl, 0f, dr, h, s.fill)
+                val hl = max(0f, 1f - abs(thm - 0.6f) / 0.5f) * 0.20f
+                if (hl > 0f) {
+                    s.fill.color = argb(hl, 1f, 1f, 1f)
+                    nc.drawRect(dl, 0f, dr, h, s.fill)
+                }
+            }
+        }
+
+
+
+
+        // 5. Page edge line on the free edge of the flap.
+        val edgeX = s.xs[cols] * w
+        if (k > 0f && edgeX > -2f && edgeX < w + 2f) {
+            s.line.strokeWidth = max(1f, w / 600f)
+            s.line.color = argb(0.40f * k, 0f, 0f, 0f)
+            nc.drawLine(edgeX, 0f, edgeX, h, s.line)
+        }
     }
+
+
+
+
+    nc.restore()
 }
 
 
-private fun mirrorHorizontally(src: Bitmap): Bitmap? = runCatching {
-    if (src.isRecycled) return@runCatching null
-    val m = Matrix().apply { preScale(-1f, 1f) }
-    Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, false)
-}.getOrNull()
 
 
 /**
@@ -330,17 +414,19 @@ internal fun composeFitSnapshot(
         val canvas = AndroidCanvas(out)
         canvas.drawColor(background)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = filter }
-        val r = right?.takeIf { !it.isRecycled }
-        if (r == null) {
+        val rt = right?.takeIf { !it.isRecycled }
+        if (rt == null) {
             drawFit(canvas, l, 0f, width.toFloat(), height.toFloat(), paint)
         } else {
             val half = width / 2f
             drawFit(canvas, l, 0f, half, height.toFloat(), paint)
-            drawFit(canvas, r, half, half, height.toFloat(), paint)
+            drawFit(canvas, rt, half, half, height.toFloat(), paint)
         }
         out
     }.getOrNull()
 }
+
+
 
 
 private fun drawFit(canvas: AndroidCanvas, bmp: Bitmap, x: Float, w: Float, h: Float, paint: Paint) {

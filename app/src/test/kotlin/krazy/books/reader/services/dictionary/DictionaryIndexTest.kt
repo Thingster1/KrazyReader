@@ -1,5 +1,6 @@
 package krazy.books.reader.services.dictionary
 
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,7 +12,18 @@ import java.nio.file.Files
 
 class DictionaryIndexTest {
 
-    private fun tempDir(): File = Files.createTempDirectory("kdx-test").toFile().apply { mkdirs() }
+    private val tempDirs = mutableListOf<File>()
+
+    private fun tempDir(): File = Files.createTempDirectory("kdx-test").toFile().apply {
+        mkdirs()
+        tempDirs.add(this)
+    }
+
+    @After
+    fun cleanupTempDirs() {
+        tempDirs.forEach { runCatching { it.deleteRecursively() } }
+        tempDirs.clear()
+    }
 
     private fun build(
         dir: File,

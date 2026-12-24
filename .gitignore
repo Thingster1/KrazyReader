@@ -12,6 +12,9 @@
 /build
 /captures
 /public
+/crengine/.cxx
+/crengine/build
+/sample
 .externalNativeBuild
 .cxx
 local.properties

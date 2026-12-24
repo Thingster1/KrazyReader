@@ -107,7 +107,8 @@ fun ReaderTopToolbar(
     quickStats: List<QuickStat>,
     onBack: () -> Unit,
     onOpenShelf: (ShelfLinkQuery) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    coverPath: String = ""
 ) {
     val context = LocalContext.current
     var timeText by remember { mutableStateOf("") }
@@ -153,6 +154,7 @@ fun ReaderTopToolbar(
                 uriString = uriString,
                 format = metadata.format,
                 cacheKey = cacheKey,
+                coverPath = coverPath,
                 contentDescription = metadata.title,
                 modifier = Modifier.width(56.dp)
             )
@@ -172,6 +174,14 @@ fun ReaderTopToolbar(
                     value = metadata.author,
                     onOpenShelf = onOpenShelf
                 )
+                if (metadata.series.isNotBlank()) {
+                    MetadataLinkText(
+                        label = "Series",
+                        field = MetadataShelfField.SERIES,
+                        value = metadata.series,
+                        onOpenShelf = onOpenShelf
+                    )
+                }
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),

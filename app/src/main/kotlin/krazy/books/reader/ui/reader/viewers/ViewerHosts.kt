@@ -1,16 +1,21 @@
 package krazy.books.reader.ui.reader.viewers
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import android.webkit.WebView
+import androidx.webkit.WebViewAssetLoader
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.comic.ComicArchiveReader
 import krazy.books.reader.engine.common.MemoryManager
 import krazy.books.reader.engine.fxl.FxlDocumentEngine
+import krazy.books.crengine.RenderedCrenginePage
+import krazy.books.reader.engine.reflowable.CrengineBookEngine
+import krazy.books.reader.engine.reflowable.ChapterMeasurement
 import krazy.books.reader.engine.reflowable.ChapterMeasurer
 import krazy.books.reader.engine.reflowable.MeasuredTocEntry
-import krazy.books.reader.engine.reflowable.ReflowableBookEngine
 import krazy.books.reader.engine.reflowable.ReflowThemeCss
 import krazy.books.reader.engine.reflowable.ReaderSurfaceResolver
 import krazy.books.reader.engine.reflowable.ReflowThemeSpec
@@ -21,14 +26,19 @@ import krazy.books.reader.engine.reflowable.toReflowSpec
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ComicLayoutMode
+import krazy.books.reader.model.HyphenationMode
 import krazy.books.reader.model.Locator
 import krazy.books.reader.model.PageTurnAnimation
 import krazy.books.reader.model.RflDisplayMode
+import krazy.books.reader.model.RflFontFace
+import krazy.books.reader.model.RflSettings
+import krazy.books.reader.model.SettingValue
 import krazy.books.reader.model.TocEntry
 import krazy.books.reader.model.ViewerCategory
 import krazy.books.reader.model.ViewerContract
 import krazy.books.reader.services.audio.AudioPlayerController
 import krazy.books.reader.services.audio.TtsTextSanitizer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,12 +53,16 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
 private data class ResolvedCfiTarget(
     val chapterIndex: Int,
@@ -63,13 +77,61 @@ private data class ResolvedCfiTarget(
  * [version] increases on every load; the surface loads each version exactly once.
  */
 data class LoadedChapterPage(
-    val html: String,
-    val baseUrl: String,
-    val version: Int,
+    val pageIndex: Int = 0,
+    val totalPages: Int = 1,
+    val version: Int = 0,
     val startAtEnd: Boolean = false,
     val progress: Float = 0f,
     val anchorId: String? = null
 )
+
+internal data class RflLayoutSnapshot(
+    val fontFace: SettingValue<RflFontFace>,
+    val fontSizeEm: SettingValue<Float>,
+    val lineHeightEm: SettingValue<Float>,
+    val paragraphSpacingEm: SettingValue<Float>,
+    val paragraphIndentEm: SettingValue<Float>,
+    val marginTopRem: SettingValue<Float>,
+    val marginBottomRem: SettingValue<Float>,
+    val marginLeftRem: SettingValue<Float>,
+    val marginRightRem: SettingValue<Float>,
+    val syncOppositeMargins: Boolean,
+    val hyphenation: Boolean,
+    val hyphenationMode: HyphenationMode,
+    val hyphenationLanguage: String,
+    val fontsFolderPath: String,
+    val customFontFamily: String,
+    val customFontPath: String,
+    val displayMode: RflDisplayMode,
+    val columns: Int,
+    val scrollPageBreaks: Boolean
+) {
+    companion object {
+        fun from(settings: RflSettings): RflLayoutSnapshot = RflLayoutSnapshot(
+            fontFace = settings.fontFace,
+            fontSizeEm = settings.fontSizeEm,
+            lineHeightEm = settings.lineHeightEm,
+            paragraphSpacingEm = settings.paragraphSpacingEm,
+            paragraphIndentEm = settings.paragraphIndentEm,
+            marginTopRem = settings.marginTopRem,
+            marginBottomRem = settings.marginBottomRem,
+            marginLeftRem = settings.marginLeftRem,
+            marginRightRem = settings.marginRightRem,
+            syncOppositeMargins = settings.syncOppositeMargins,
+            hyphenation = settings.hyphenation,
+            hyphenationMode = settings.hyphenationMode,
+            hyphenationLanguage = settings.hyphenationLanguage,
+            fontsFolderPath = settings.fontsFolderPath,
+            customFontFamily = settings.customFontFamily,
+            customFontPath = settings.customFontPath,
+            displayMode = settings.displayMode,
+            columns = settings.columns,
+            scrollPageBreaks = settings.scrollPageBreaks
+        )
+    }
+}
+
+internal fun RflSettings.layoutSnapshot(): RflLayoutSnapshot = RflLayoutSnapshot.from(this)
 
 private object ReflowableCfiHelper {
     private fun sanitizeAssertion(raw: String): String =
@@ -228,6 +290,8 @@ sealed class ActiveViewerHost(
     override fun applySettings() {
         _settingsTick.value += 1
     }
+
+    open fun trimMemory(level: Int) {}
 }
 
 class ComicViewerHost(
@@ -319,33 +383,15 @@ class ReflowableViewerHost(
     private val settingsRepo: SettingsRepository
 ) : ActiveViewerHost(ViewerCategory.REFLOWABLE, format) {
 
-    var engine: ReflowableBookEngine? = null
+    var engine: CrengineBookEngine? = null
         private set
     val chapterMeasurer = ChapterMeasurer()
     val memory = MemoryManager()
 
     private val hostScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var measureJob: Job? = null
-
-    val measuredTocFlow: StateFlow<List<MeasuredTocEntry>> =
-        combine(_toc, chapterMeasurer.measurements) { toc, measurements ->
-            buildMeasuredTocFlow(toc, measurements)
-        }.stateIn(
-            hostScope,
-            SharingStarted.Eagerly,
-            buildMeasuredTocFlow(_toc.value, chapterMeasurer.measurements.value)
-        )
-
-    init {
-        hostScope.launch {
-            settingsRepo.rflSettings.drop(1).collect {
-                engine?.let { eng -> scheduleChapterMeasurement(eng, delayMs = 60L) }
-            }
-        }
-    }
-
-    @Volatile
-    var webViewRef: WebView? = null
+    private val stateLock = Any()
+    private val turnMutex = Mutex()
+    private var pageVersion: Int = 0
 
     @Volatile
     var lastSelectedText: String = ""
@@ -356,54 +402,68 @@ class ReflowableViewerHost(
     @Volatile
     var currentSubPageTotal: Int = 1
 
-    // Kept for call-site compatibility. The surface now reads the same values from
-    // LoadedChapterPage, which cannot be consumed by the wrong page load.
-    @Volatile
-    var pendingStartAtEnd: Boolean = false
-
-    @Volatile
-    var pendingProgress: Float = 0f
-
-    @Volatile
-    var pendingAnchorId: String? = null
-
-    // Kept for call-site compatibility; the surface uses chapterPage.
-    private val _currentHtml = MutableStateFlow("")
-    val currentHtml: StateFlow<String> = _currentHtml.asStateFlow()
-
-    private val _chapterPage = MutableStateFlow(LoadedChapterPage(html = "", baseUrl = "", version = 0))
+    private val _chapterPage = MutableStateFlow(LoadedChapterPage())
     val chapterPage: StateFlow<LoadedChapterPage> = _chapterPage.asStateFlow()
 
-    // Serialises chapter loads so rapid taps / settings changes can never interleave.
-    private val loadMutex = Mutex()
-    private val turnMutex = Mutex()
-    private var loadVersion = 0
+    private val _chapterReady = MutableStateFlow(false)
+    val chapterReady: StateFlow<Boolean> = _chapterReady.asStateFlow()
+
+    val measuredTocFlow: StateFlow<List<MeasuredTocEntry>> =
+        combine(_toc, _chapterPage) { toc, page ->
+            val total = page.totalPages.coerceAtLeast(1)
+            toc.mapIndexed { idx, entry ->
+                val start = entry.locator.pageIndex.coerceIn(0, total - 1)
+                val nextStart = toc.getOrNull(idx + 1)?.locator?.pageIndex
+                    ?.coerceIn(start, total) ?: total
+                MeasuredTocEntry(
+                    entry = entry,
+                    chapterIndex = idx,
+                    startPage = start + 1,
+                    pages = (nextStart - start).coerceAtLeast(1),
+                    wordCount = entry.wordCount
+                )
+            }
+        }.stateIn(
+            hostScope,
+            SharingStarted.Eagerly,
+            emptyList()
+        )
 
     override suspend fun open(uri: Uri, locator: Locator?) {
-        val eng = ReflowableBookEngine(context, uri, format)
-        eng.isJsAllowedFlag = settingsRepo.securitySettings.value.allowBookJs
+        val eng = CrengineBookEngine(context, uri, format)
         val (meta, tocList) = eng.open()
         engine = eng
         memory.registerResource(eng) { it.close() }
+        memory.registerTrimmable(eng)
         _metadata.value = meta
         _toc.value = tocList
-
-        val resolved: ResolvedCfiTarget? = ReflowableCfiHelper.resolve(eng.chapters, locator?.cfi)
-        val targetChapter = (resolved?.chapterIndex ?: locator?.chapterIndex ?: 0)
-            .coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
-        val targetRatio = (resolved?.progressFraction?.takeIf { it > 0f }
-            ?: locator?.scrollOffsetRatio
-            ?: 0f).coerceIn(0f, 1f)
-
-        loadChapter(
-            index = targetChapter,
-            scrollRatio = targetRatio,
-            anchorId = resolved?.anchorId
-        )
-        scheduleChapterMeasurement(eng, delayMs = 150L)
+        val targetPage = resolveInitialPage(eng, tocList, locator)
+        eng.goToPage(targetPage)
+        publishPage(eng.currentPage, eng.pageCount, startAtEnd = false, progress = fractionForPage(eng.currentPage, eng.pageCount))
     }
 
-    private var themePushJob: Job? = null
+    private fun resolveInitialPage(
+        eng: CrengineBookEngine,
+        toc: List<TocEntry>,
+        locator: Locator?
+    ): Int {
+        val total = eng.pageCount.coerceAtLeast(1)
+        if (locator == null) return 0
+        val cfiPage = locator.cfi.takeIf { it.startsWith("page:") }
+            ?.removePrefix("page:")?.toIntOrNull()
+        if (cfiPage != null) return cfiPage.coerceIn(0, total - 1)
+        if (locator.pageIndex in 1 until total) return locator.pageIndex
+        if (locator.chapterIndex > 0) {
+            val tocPage = toc.getOrNull(locator.chapterIndex)?.locator?.pageIndex
+            if (tocPage != null) return tocPage.coerceIn(0, total - 1)
+        }
+        val ratio = when {
+            locator.progressFraction > 0f -> locator.progressFraction
+            locator.scrollOffsetRatio > 0f -> locator.scrollOffsetRatio
+            else -> 0f
+        }
+        return (ratio.coerceIn(0f, 1f) * (total - 1)).roundToInt().coerceIn(0, total - 1)
+    }
 
     suspend fun currentThemeSpec(): ReflowThemeSpec {
         val theme = settingsRepo.readerTheme.value
@@ -412,31 +472,187 @@ class ReflowableViewerHost(
         return theme.effectiveThemeForRendering(palette).toReflowSpec(palette)
     }
 
-
-    /** Pushes theme colours into the live page; no chapter reload. */
-    fun pushThemeToWebView() {
-        val wv = webViewRef ?: return
-        themePushJob?.cancel()
-        themePushJob = hostScope.launch {
-            val spec = currentThemeSpec()
-            val js = ReflowThemeCss.applyScript(ReflowThemeCss.resolve(spec))
-            withContext(Dispatchers.Main) {
-                if (webViewRef === wv) {
-                    runCatching { wv.evaluateJavascript(js, null) }
-                }
-            }
+    override fun applySettings() {
+        super.applySettings()
+        synchronized(stateLock) {
+            pageVersion += 1
+            _chapterPage.value = _chapterPage.value.copy(version = pageVersion)
         }
     }
 
-    fun attachWebView(webView: WebView) {
-        webViewRef = webView
-        memory.registerWebView(webView)
+    suspend fun onSettingsChanged(newSettings: RflSettings, newAllowBookJs: Boolean) {
+        applySettings()
     }
 
-    fun detachWebView(webView: WebView) {
-        if (webViewRef === webView) webViewRef = null
-        memory.unregisterWebView(webView)
-        memory.safeDestroyWebView(webView)
+    fun markChapterReady(version: Int): Boolean {
+        synchronized(stateLock) {
+            if (version != pageVersion) return false
+            _chapterReady.value = true
+            return true
+        }
+    }
+
+    private fun fractionForPage(page: Int, total: Int): Float =
+        if (total <= 1) 0f else page.toFloat() / (total - 1).toFloat()
+
+    private fun titleForPage(page: Int, toc: List<TocEntry>, fallback: String): String {
+        var title = fallback
+        for (entry in toc) {
+            if (entry.locator.pageIndex <= page) title = entry.title else break
+        }
+        return title
+    }
+
+    private fun publishPage(
+        page: Int,
+        totalPages: Int,
+        startAtEnd: Boolean = false,
+        progress: Float? = null
+    ) {
+        val safeTotal = totalPages.coerceAtLeast(1)
+        val safePage = page.coerceIn(0, safeTotal - 1)
+        val toc = _toc.value
+        val tocIndex = toc.indexOfLast { it.locator.pageIndex <= safePage }.coerceAtLeast(0)
+        val title = titleForPage(safePage, toc, _metadata.value.title)
+        val ratio = progress ?: fractionForPage(safePage, safeTotal)
+        synchronized(stateLock) {
+            pageVersion += 1
+            currentSubPageIndex = safePage
+            currentSubPageTotal = safeTotal
+            _chapterReady.value = true
+            _chapterPage.value = LoadedChapterPage(
+                pageIndex = safePage,
+                totalPages = safeTotal,
+                version = pageVersion,
+                startAtEnd = startAtEnd,
+                progress = ratio
+            )
+            _locator.value = Locator(
+                progressFraction = ratio.coerceIn(0f, 1f),
+                chapterIndex = tocIndex,
+                pageIndex = safePage,
+                entryIndex = tocIndex,
+                cfi = "page:$safePage",
+                scrollOffsetRatio = if (safeTotal <= 1) 0f else safePage.toFloat() / safeTotal.toFloat(),
+                chapterTitle = title
+            )
+            val meta = _metadata.value
+            if (meta.totalPages != safeTotal) {
+                _metadata.value = meta.copy(totalPages = safeTotal)
+            }
+        }
+        syncChapterMeasurements(toc, safeTotal)
+    }
+
+    private fun syncChapterMeasurements(toc: List<TocEntry>, totalPages: Int) {
+        if (toc.isEmpty()) {
+            chapterMeasurer.reportExternalMeasurements(emptyList(), totalPages)
+            return
+        }
+        val safeTotal = totalPages.coerceAtLeast(1)
+        val list = toc.mapIndexed { idx, entry ->
+            val start = entry.locator.pageIndex.coerceIn(0, safeTotal - 1)
+            val nextStart = toc.getOrNull(idx + 1)?.locator?.pageIndex
+                ?.coerceIn(start, safeTotal) ?: safeTotal
+            ChapterMeasurement(
+                chapterIndex = idx,
+                title = entry.title,
+                estimatedPages = (nextStart - start).coerceAtLeast(1),
+                wordCount = entry.wordCount,
+                isLiveMeasured = true
+            )
+        }
+        chapterMeasurer.reportExternalMeasurements(list, safeTotal)
+    }
+
+    fun updateSubPageState(pageIdx: Int, totalPages: Int, version: Int = 0) {
+        val safeTotal = totalPages.coerceAtLeast(1)
+        val safePage = pageIdx.coerceIn(0, safeTotal - 1)
+        val toc = _toc.value
+        synchronized(stateLock) {
+            if (version > 0 && version != pageVersion) return
+            if (safePage == currentSubPageIndex && safeTotal == currentSubPageTotal) return
+            currentSubPageIndex = safePage
+            currentSubPageTotal = safeTotal
+            val current = _chapterPage.value
+            _chapterPage.value = current.copy(pageIndex = safePage, totalPages = safeTotal)
+            val tocIndex = toc.indexOfLast { it.locator.pageIndex <= safePage }.coerceAtLeast(0)
+            _locator.value = _locator.value.copy(
+                pageIndex = safePage,
+                chapterIndex = tocIndex,
+                entryIndex = tocIndex,
+                progressFraction = fractionForPage(safePage, safeTotal),
+                scrollOffsetRatio = if (safeTotal <= 1) 0f else safePage.toFloat() / safeTotal.toFloat(),
+                cfi = "page:$safePage",
+                chapterTitle = titleForPage(safePage, toc, _metadata.value.title)
+            )
+            if (_metadata.value.totalPages != safeTotal) {
+                _metadata.value = _metadata.value.copy(totalPages = safeTotal)
+            }
+        }
+        syncChapterMeasurements(toc, safeTotal)
+    }
+
+    private fun needsTurnSnapshot(): Boolean =
+        settingsRepo.animationSettings.value.pageTurnAnimation != PageTurnAnimation.NONE
+
+    override suspend fun next(): Boolean = turnMutex.withLock {
+        val eng = engine
+        if (eng == null) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
+        val current = _chapterPage.value.pageIndex
+        val total = eng.pageCount.coerceAtLeast(1)
+        if (current + 1 >= total) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
+        primeTurnDirection(1)
+        if (needsTurnSnapshot()) captureTurnSnapshot() else clearCurlSnapshot()
+        eng.goToPage(current + 1)
+        publishPage(eng.currentPage, eng.pageCount)
+        advanceTurn(1)
+        true
+    }
+
+    override suspend fun prev(): Boolean = turnMutex.withLock {
+        val eng = engine
+        if (eng == null) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
+        val current = _chapterPage.value.pageIndex
+        if (current <= 0) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
+        primeTurnDirection(-1)
+        if (needsTurnSnapshot()) captureTurnSnapshot() else clearCurlSnapshot()
+        eng.goToPage(current - 1)
+        publishPage(eng.currentPage, eng.pageCount)
+        advanceTurn(-1)
+        true
+    }
+
+    override suspend fun goTo(locator: Locator) = turnMutex.withLock {
+        clearCurlSnapshot()
+        val eng = engine ?: return@withLock
+        val total = eng.pageCount.coerceAtLeast(1)
+        val toc = _toc.value
+        val cfiPage = locator.cfi.takeIf { it.startsWith("page:") }
+            ?.removePrefix("page:")?.toIntOrNull()
+        val page = when {
+            cfiPage != null -> cfiPage
+            locator.pageIndex in 0 until total && (locator.pageIndex > 0 || locator.chapterIndex == 0) -> locator.pageIndex
+            locator.chapterIndex in toc.indices -> toc[locator.chapterIndex].locator.pageIndex
+            locator.progressFraction > 0f -> (locator.progressFraction.coerceIn(0f, 1f) * (total - 1)).roundToInt()
+            else -> 0
+        }.coerceIn(0, total - 1)
+        advanceTurn(0)
+        eng.goToPage(page)
+        publishPage(eng.currentPage, eng.pageCount)
+        Unit
     }
 
     suspend fun loadChapter(
@@ -445,261 +661,56 @@ class ReflowableViewerHost(
         startAtEnd: Boolean = false,
         anchorId: String? = null
     ) {
-        loadMutex.withLock {
-            val eng = engine ?: return@withLock
-            val clamped = index.coerceIn(0, (eng.chapters.size - 1).coerceAtLeast(0))
-            val clampedRatio = scrollRatio.coerceIn(0f, 1f)
-            val settings = settingsRepo.rflSettings.value
-            val allowJs = settingsRepo.securitySettings.value.allowBookJs
-            eng.isJsAllowedFlag = allowJs
+        val page = engine?.tocPageForChapter(index) ?: 0
+        goTo(Locator(pageIndex = page, chapterIndex = index, cfi = "page:$page"))
+    }
 
-            currentSubPageIndex = 0
-            currentSubPageTotal = 1
-            pendingStartAtEnd = startAtEnd
-            pendingProgress = if (startAtEnd) 1f else clampedRatio
-            pendingAnchorId = anchorId
-
-            val themeSpec = currentThemeSpec()
-            val html = withContext(Dispatchers.IO) {
-                eng.getStyledChapterHtml(
-                    chapterIndex = clamped,
-                    settings = settings,
-                    allowBookJs = allowJs,
-                    startAtEnd = startAtEnd,
-                    theme = themeSpec
-                )
-            }
-            val baseUrl = eng.assetBaseForChapter(clamped)
-
-            val total = eng.chapters.size.coerceAtLeast(1)
-            val title = eng.chapters.getOrNull(clamped)?.title ?: "Chapter ${clamped + 1}"
-            val cfi = ReflowableCfiHelper.build(
-                chapters = eng.chapters,
-                chapterIndex = clamped,
-                subPageIndex = 0,
-                subPageTotal = 1,
-                progressFraction = pendingProgress,
-                anchorId = anchorId
-            ).ifBlank { "chapter:$clamped" }
-
-            // Locator first, page last: the WebView must never see new HTML with the old chapter.
-            _locator.value = Locator(
-                progressFraction = ((clamped + pendingProgress) / total.toFloat()).coerceIn(0f, 1f),
-                chapterIndex = clamped,
-                scrollOffsetRatio = pendingProgress,
-                cfi = cfi,
-                chapterTitle = title
-            )
-            _currentHtml.value = html
-            loadVersion += 1
-            _chapterPage.value = LoadedChapterPage(
-                html = html,
-                baseUrl = baseUrl,
-                version = loadVersion,
-                startAtEnd = startAtEnd,
-                progress = if (startAtEnd) 0f else clampedRatio,
-                anchorId = anchorId
-            )
+    suspend fun renderPageBitmap(width: Int, height: Int): RenderedCrenginePage? {
+        val eng = engine ?: return null
+        if (width <= 0 || height <= 0) return null
+        val settings = settingsRepo.rflSettings.value
+        val theme = currentThemeSpec()
+        val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        val targetPage = _chapterPage.value.pageIndex
+        return kotlinx.coroutines.withContext(Dispatchers.IO) {
+            eng.renderPage(targetPage, width, height, settings, theme, density)
         }
     }
 
-    fun updateSubPageState(pageIdx: Int, totalPages: Int) {
-        val safeTotal = totalPages.coerceAtLeast(1)
-        val safeIdx = pageIdx.coerceIn(0, safeTotal - 1)
-        currentSubPageIndex = safeIdx
-        currentSubPageTotal = safeTotal
-
-        val eng = engine
-        val totalCh = (eng?.chapters?.size ?: 1).coerceAtLeast(1)
-        val ratio = if (safeTotal <= 1) 0f else safeIdx.toFloat() / safeTotal.toFloat()
-        val ch = _locator.value.chapterIndex
-        val updatedCfi = eng?.let {
-            ReflowableCfiHelper.build(
-                chapters = it.chapters,
-                chapterIndex = ch,
-                subPageIndex = safeIdx,
-                subPageTotal = safeTotal,
-                progressFraction = ratio
-            )
-        }?.takeIf { it.isNotBlank() } ?: _locator.value.cfi
-
-        chapterMeasurer.reportLiveChapterPages(ch, safeTotal)
-        _locator.value = _locator.value.copy(
-            progressFraction = ((ch + ratio) / totalCh.toFloat()).coerceIn(0f, 1f),
-            scrollOffsetRatio = ratio,
-            cfi = updatedCfi
-        )
-    }
-
-    override suspend fun next(): Boolean = turnMutex.withLock {
-        primeTurnDirection(1)
-        val s = settingsRepo.rflSettings.value
-        val wv = webViewRef
-        val wantsSnapshot = needsTurnSnapshot()
-        var snapshotCaptured = false
-        var snapshotAttempted = false
-
-        if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
-            val movedInChapter = withContext(Dispatchers.Main) {
-                if (wantsSnapshot) {
-                    snapshotAttempted = true
-                    snapshotCaptured = captureTurnSnapshot()
-                }
-                evaluateJsBoolean(wv, "window.krazyNextSubPage && window.krazyNextSubPage()")
-            }
-            if (movedInChapter) {
-                if (!snapshotCaptured) clearCurlSnapshot()
-                advanceTurn(1)
-                return@withLock true
-            }
+    suspend fun followLink(href: String): Boolean = turnMutex.withLock {
+        val eng = engine ?: return@withLock false
+        val ok = eng.followLink(href)
+        if (ok) {
+            val total = eng.pageCount.coerceAtLeast(1)
+            publishPage(eng.currentPage, total)
         }
-
-        val total = engine?.chapters?.size
-        if (total == null) {
-            clearCurlSnapshot()
-            return@withLock false
-        }
-        val current = _locator.value.chapterIndex
-        if (current + 1 >= total) {
-            clearCurlSnapshot()
-            return@withLock false
-        }
-        if (wantsSnapshot && !snapshotAttempted && wv != null) {
-            snapshotAttempted = true
-            snapshotCaptured = withContext(Dispatchers.Main) { captureTurnSnapshot() }
-        }
-        if (!snapshotCaptured) clearCurlSnapshot()
-        loadChapter(current + 1)
-        advanceTurn(1)
-        true
-    }
-
-    override suspend fun prev(): Boolean = turnMutex.withLock {
-        primeTurnDirection(-1)
-        val s = settingsRepo.rflSettings.value
-        val wv = webViewRef
-        val wantsSnapshot = needsTurnSnapshot()
-        var snapshotCaptured = false
-        var snapshotAttempted = false
-
-        if (s.displayMode == RflDisplayMode.PAGE && wv != null) {
-            val movedInChapter = withContext(Dispatchers.Main) {
-                if (wantsSnapshot) {
-                    snapshotAttempted = true
-                    snapshotCaptured = captureTurnSnapshot()
-                }
-                evaluateJsBoolean(wv, "window.krazyPrevSubPage && window.krazyPrevSubPage()")
-            }
-            if (movedInChapter) {
-                if (!snapshotCaptured) clearCurlSnapshot()
-                advanceTurn(-1)
-                return@withLock true
-            }
-        }
-
-        val current = _locator.value.chapterIndex
-        if (current <= 0) {
-            clearCurlSnapshot()
-            return@withLock false
-        }
-        if (wantsSnapshot && !snapshotAttempted && wv != null) {
-            snapshotAttempted = true
-            snapshotCaptured = withContext(Dispatchers.Main) { captureTurnSnapshot() }
-        }
-        if (!snapshotCaptured) clearCurlSnapshot()
-        loadChapter(current - 1, startAtEnd = true)
-        advanceTurn(-1)
-        true
-    }
-
-    private fun needsTurnSnapshot(): Boolean =
-        settingsRepo.animationSettings.value.pageTurnAnimation != PageTurnAnimation.NONE
-
-    override suspend fun goTo(locator: Locator) = turnMutex.withLock {
-        clearCurlSnapshot()
-        val eng = engine
-        val resolved: ResolvedCfiTarget? = eng?.let { ReflowableCfiHelper.resolve(it.chapters, locator.cfi) }
-        val targetChapter = resolved?.chapterIndex ?: locator.chapterIndex
-        val targetRatio = resolved?.progressFraction?.takeIf { it > 0f } ?: locator.scrollOffsetRatio
-        advanceTurn(0)
-        loadChapter(
-            index = targetChapter,
-            scrollRatio = targetRatio,
-            anchorId = resolved?.anchorId
-        )
-    }
-
-    override fun applySettings() {
-        super.applySettings()
-        engine?.let { eng ->
-            scheduleChapterMeasurement(eng, delayMs = 200L)
-        }
-    }
-
-    private fun scheduleChapterMeasurement(eng: ReflowableBookEngine, delayMs: Long) {
-        measureJob?.cancel()
-        val chaptersSnapshot = eng.chapters
-        measureJob = hostScope.launch(Dispatchers.Default) {
-            delay(delayMs)
-            chapterMeasurer.measureAll(
-                chapters = chaptersSnapshot,
-                settings = settingsRepo.rflSettings.value,
-                viewportWidthDp = 412,
-                viewportHeightDp = 860,
-                anchorChapter = _locator.value.chapterIndex
-            )
-        }
+        ok
     }
 
     override suspend fun selectedText(): String? = lastSelectedText.takeIf { it.isNotBlank() }
 
     suspend fun extractVisibleTtsText(includeCode: Boolean = false): String {
-        val wv = webViewRef
-        if (wv != null) {
-            val rawVisible = withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine<String> { cont ->
-                    val arg = if (includeCode) "true" else "false"
-                    wv.evaluateJavascript("window.krazyExtractVisiblePageText ? window.krazyExtractVisiblePageText($arg) : ''") { res ->
-                        val cleaned = res?.trim()?.removeSurrounding("\"")
-                            ?.replace("\\n", "\n")
-                            ?.replace("\\\"", "\"")
-                            .orEmpty()
-                        if (cont.isActive) cont.resume(cleaned)
-                    }
-                }
-            }
-            val prose = TtsTextSanitizer.extractVisibleProse(rawVisible)
-            if (prose.isNotBlank()) return prose
+        val raw = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            engine?.currentPageText().orEmpty()
         }
-        val fallbackChapter = withContext(Dispatchers.IO) {
-            engine?.getChapterPlainText(_locator.value.chapterIndex).orEmpty()
-        }
-        return TtsTextSanitizer.extractVisibleProse(fallbackChapter)
+        return TtsTextSanitizer.extractVisibleProse(raw)
     }
 
-    private suspend fun evaluateJsBoolean(wv: WebView, script: String): Boolean =
-        withContext(Dispatchers.Main) {
-            suspendCancellableCoroutine { cont ->
-                try {
-                    wv.evaluateJavascript("(function(){ try { return !!($script); } catch (e) { return false; } })()") { result ->
-                        if (cont.isActive) cont.resume(result == "true")
-                    }
-                } catch (_: Throwable) {
-                    if (cont.isActive) cont.resume(false)
-                }
-            }
-        }
+    override fun trimMemory(level: Int) {
+        clearCurlSnapshot()
+        chapterMeasurer.pauseFor(1500)
+        memory.trimMemory(level)
+    }
 
     override fun release() {
-        measureJob?.cancel()
         hostScope.cancel()
         clearCurlSnapshot()
         chapterMeasurer.release()
-        webViewRef = null
         memory.destroy()
         engine = null
     }
 }
+
 
 class FxlViewerHost(
     private val context: Context,

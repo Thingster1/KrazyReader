@@ -74,6 +74,7 @@ class SevenZipArchive internal constructor(
         return read(entry, maxBytes)
     }
 
+    @Synchronized
     override fun close() {
         runCatching { archive.close() }
         runCatching { stream?.close() }

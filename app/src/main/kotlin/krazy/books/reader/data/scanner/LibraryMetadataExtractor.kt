@@ -21,10 +21,13 @@ data class ExtractedLibraryMetadata(
     val title: String,
     val author: String = "Unknown Author",
     val series: String = "",
+    val seriesNumber: String = "",
     val genre: String = "",
     val publisher: String = "",
     val year: String = "",
     val tagsCsv: String = "",
+    val description: String = "",
+    val coverPath: String = "",
     val totalPages: Int = 1,
     val totalChapters: Int = 1
 )
@@ -41,14 +44,22 @@ object LibraryMetadataExtractor {
             when (format) {
                 BookFormat.EPUB -> extractEpubMetadata(context, uri, fallbackTitle)
                 BookFormat.MOBI -> {
-                    val m = MobiParser.extractMetadataOnly(context.contentResolver, uri, fallbackTitle, context.cacheDir).metadata
+                    val m = MobiParser.extractMetadataOnly(
+                        resolver = context.contentResolver,
+                        uri = uri,
+                        fallbackName = fallbackTitle,
+                        cacheDir = context.cacheDir,
+                        includeCover = false
+                    ).metadata
                     ExtractedLibraryMetadata(
                         title = m.title.ifBlank { fallbackTitle },
                         author = m.author.ifBlank { "Unknown Author" },
                         series = m.series,
                         genre = m.genre,
                         publisher = m.publisher,
-                        year = m.year
+                        year = m.year,
+                        description = m.description,
+                        coverPath = "mobi:cover"
                     )
                 }
                 BookFormat.FB2 -> extractFb2Metadata(context, uri, fallbackTitle)
@@ -74,7 +85,13 @@ object LibraryMetadataExtractor {
                 ?: return ExtractedLibraryMetadata(fallbackTitle)
             val opfPath = parseContainerOpfPath(containerBytes) ?: return ExtractedLibraryMetadata(fallbackTitle)
             val opfBytes = zip.read(opfPath, 2 * 1024 * 1024) ?: return ExtractedLibraryMetadata(fallbackTitle)
-            return parseOpfMetadata(opfBytes, fallbackTitle)
+            val parsed = parseOpfMetadata(opfBytes, fallbackTitle, opfPath)
+            val resolvedCover = CoverResolver.resolveEpub(zip, readBytes = false)
+            return if (resolvedCover != null) {
+                parsed.copy(coverPath = resolvedCover.entryPath)
+            } else {
+                parsed
+            }
         }
     }
 
@@ -87,7 +104,11 @@ object LibraryMetadataExtractor {
             ?.attr("full-path")?.takeIf { it.isNotBlank() }
     }
 
-    private fun parseOpfMetadata(bytes: ByteArray, fallbackTitle: String): ExtractedLibraryMetadata {
+    private fun parseOpfMetadata(
+        bytes: ByteArray,
+        fallbackTitle: String,
+        opfPath: String = ""
+    ): ExtractedLibraryMetadata {
         val doc = Jsoup.parse(ByteArrayInputStream(bytes), "UTF-8", "", JsoupXmlParser.xmlParser())
         var title = fallbackTitle
         val authors = mutableListOf<String>()
@@ -95,41 +116,118 @@ object LibraryMetadataExtractor {
         var year = ""
         val subjects = mutableListOf<String>()
         var series = ""
+        var seriesNumber = ""
+        var seriesCollectionId = ""
+        var description = ""
         var spineCount = 0
+        var metaCoverId = ""
+        var guideCoverHref = ""
+        val manifestById = mutableMapOf<String, String>()
+        val manifestCoverCandidates = mutableListOf<String>()
 
         for (el in doc.allElements) {
             when (el.localTagName()) {
                 "title" -> el.text().trim().takeIf { it.isNotEmpty() }?.let { title = it }
                 "creator" -> el.text().trim().takeIf { it.isNotEmpty() && it !in authors }?.let { authors.add(it) }
                 "publisher" -> if (publisher.isBlank()) publisher = el.text().trim()
+                "description" -> if (description.isBlank()) {
+                    el.text().trim().takeIf { it.isNotEmpty() }?.let { description = it }
+                }
                 "date" -> if (year.isBlank()) {
                     val v = el.text().trim()
                     if (v.isNotEmpty()) year = Regex("\\d{4}").find(v)?.value ?: v.take(4)
                 }
                 "subject" -> el.text().trim().takeIf { it.isNotEmpty() && it !in subjects }?.let { subjects.add(it) }
+                "item" -> {
+                    val id = el.attr("id").trim()
+                    val href = el.attr("href").trim()
+                    val mediaType = el.attr("media-type").trim()
+                    val properties = el.attr("properties").trim()
+                    if (id.isNotBlank() && href.isNotBlank()) manifestById[id] = href
+                    if (href.isNotBlank() && mediaType.startsWith("image/", ignoreCase = true) &&
+                        (properties.split(' ').any { it.equals("cover-image", true) } ||
+                            id.contains("cover", true) || href.contains("cover", true))
+                    ) {
+                        if (properties.split(' ').any { it.equals("cover-image", true) }) {
+                            manifestCoverCandidates.add(0, href)
+                        } else {
+                            manifestCoverCandidates.add(href)
+                        }
+                    }
+                }
+                "reference" -> {
+                    if (el.attr("type").trim().equals("cover", ignoreCase = true)) {
+                        guideCoverHref = el.attr("href").trim()
+                    }
+                }
                 "meta" -> {
                     val prop = el.attr("property").trim()
                     val name = el.attr("name").trim()
                     val content = el.attr("content").trim()
-                    if (name == "calibre:series" && content.isNotBlank()) series = content
-                    else if (prop == "belongs-to-collection" && series.isBlank()) {
-                        el.text().trim().takeIf { it.isNotBlank() }?.let { series = it }
+                    when {
+                        name == "calibre:series" && content.isNotBlank() -> series = content
+                        name == "calibre:series_index" && content.isNotBlank() -> seriesNumber = content
+                        prop == "belongs-to-collection" && series.isBlank() -> {
+                            el.text().trim().takeIf { it.isNotBlank() }?.let {
+                                series = it
+                                seriesCollectionId = el.attr("id").trim()
+                            }
+                        }
+                        prop == "group-position" -> {
+                            val pos = content.ifBlank { el.text().trim() }
+                            if (pos.isNotBlank()) {
+                                val refines = el.attr("refines").trim().removePrefix("#")
+                                if (seriesCollectionId.isBlank() || refines.isBlank() || refines == seriesCollectionId) {
+                                    seriesNumber = pos
+                                }
+                            }
+                        }
+                        name.equals("cover", ignoreCase = true) && content.isNotBlank() -> {
+                            metaCoverId = content
+                        }
                     }
                 }
                 "itemref" -> spineCount++
             }
         }
 
+        val coverHref = manifestCoverCandidates.firstOrNull()
+            ?: manifestById[metaCoverId]
+            ?: guideCoverHref.takeIf { it.isNotBlank() }
+            ?: ""
+        val coverPath = if (coverHref.isNotBlank()) {
+            val baseDir = opfPath.substringBeforeLast('/', "")
+            val clean = coverHref.substringBefore('#').substringBefore('?')
+            if (clean.startsWith("/")) clean.trimStart('/')
+            else if (baseDir.isBlank()) clean
+            else normalizeRelativePath("$baseDir/$clean")
+        } else ""
+
         return ExtractedLibraryMetadata(
             title = title,
             author = authors.joinToString(", ").ifBlank { "Unknown Author" },
             series = series,
+            seriesNumber = seriesNumber,
             genre = subjects.firstOrNull().orEmpty(),
             publisher = publisher,
             year = year,
             tagsCsv = subjects.drop(1).joinToString(", "),
+            description = description,
+            coverPath = coverPath,
             totalChapters = spineCount.coerceAtLeast(1)
         )
+    }
+
+    private fun normalizeRelativePath(path: String): String {
+        val out = ArrayDeque<String>()
+        for (segment in path.replace('\\', '/').split('/')) {
+            when (segment) {
+                "", "." -> Unit
+                ".." -> if (out.isNotEmpty()) out.removeLast()
+                else -> out.addLast(segment)
+            }
+        }
+        return out.joinToString("/")
     }
 
     private fun extractFb2Metadata(context: Context, uri: Uri, fallbackTitle: String): ExtractedLibraryMetadata {
@@ -153,22 +251,27 @@ object LibraryMetadataExtractor {
                 ?.filter { it.localTagName() == "genre" }
                 ?.mapNotNull { it.text().trim().takeIf { g -> g.isNotBlank() } }
                 .orEmpty()
-            val series = titleInfo?.allElements?.firstOrNull { it.localTagName() == "sequence" }
-                ?.attr("name")?.trim().orEmpty()
+            val sequenceEl = titleInfo?.allElements?.firstOrNull { it.localTagName() == "sequence" }
+            val series = sequenceEl?.attr("name")?.trim().orEmpty()
+            val seriesNumber = sequenceEl?.attr("number")?.trim().orEmpty()
             val dateText = titleInfo?.allElements?.firstOrNull { it.localTagName() == "date" }?.text()?.trim()
                 ?: publishInfo?.allElements?.firstOrNull { it.localTagName() == "year" }?.text()?.trim().orEmpty()
             val year = if (dateText.isNotBlank()) Regex("\\d{4}").find(dateText)?.value ?: dateText.take(4) else ""
             val publisher = publishInfo?.allElements?.firstOrNull { it.localTagName() == "publisher" }
+                ?.text()?.trim().orEmpty()
+            val description = titleInfo?.allElements?.firstOrNull { it.localTagName() == "annotation" }
                 ?.text()?.trim().orEmpty()
 
             return ExtractedLibraryMetadata(
                 title = title,
                 author = authors.joinToString(", ").ifBlank { "Unknown Author" },
                 series = series,
+                seriesNumber = seriesNumber,
                 genre = genres.firstOrNull().orEmpty(),
                 publisher = publisher,
                 year = year,
-                tagsCsv = genres.drop(1).joinToString(", ")
+                tagsCsv = genres.drop(1).joinToString(", "),
+                description = description
             )
         }
         return ExtractedLibraryMetadata(fallbackTitle)
@@ -209,11 +312,13 @@ object LibraryMetadataExtractor {
         val doc = Jsoup.parse(ByteArrayInputStream(bytes), "UTF-8", "", JsoupXmlParser.xmlParser())
         var title = fallbackTitle
         var series = ""
+        var seriesNumber = ""
         var writer = ""
         var publisher = ""
         var genre = ""
         var year = ""
         var tags = ""
+        var description = ""
 
         for (el in doc.allElements) {
             val v = el.text().trim()
@@ -221,22 +326,26 @@ object LibraryMetadataExtractor {
             when (el.localTagName()) {
                 "title" -> title = v
                 "series" -> series = v
+                "number" -> seriesNumber = v
                 "writer" -> writer = v
                 "penciller" -> if (writer.isBlank()) writer = v
                 "publisher" -> publisher = v
                 "genre" -> genre = v
                 "year" -> year = v.take(4)
                 "tags" -> tags = v
+                "summary" -> if (description.isBlank()) description = v
             }
         }
         return ExtractedLibraryMetadata(
             title = title,
             author = writer.ifBlank { "Unknown Author" },
             series = series,
+            seriesNumber = seriesNumber,
             genre = genre,
             publisher = publisher,
             year = year,
             tagsCsv = tags,
+            description = description,
             totalPages = pageCount.coerceAtLeast(1)
         )
     }

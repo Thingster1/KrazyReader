@@ -409,9 +409,26 @@ private fun buildStandaloneSfnt(src: ByteArray, faceOffset: Int): ByteArray? {
     return out
 }
 
+private const val MAX_EXTRACTED_FONT_FILES = 128
+private const val EXTRACTED_FONT_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
+
 private fun extractedFontDir(context: Context?): File {
     val base = context?.filesDir ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
     return File(base, "krazy_fonts")
+}
+
+private fun pruneExtractedFonts(dir: File) {
+    val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+    val now = System.currentTimeMillis()
+    var excess = files.size - MAX_EXTRACTED_FONT_FILES
+    for (file in files) {
+        val stale = now - file.lastModified() > EXTRACTED_FONT_MAX_AGE_MS
+        if (excess > 0 || stale) {
+            if (runCatching { file.delete() }.getOrDefault(false) && excess > 0) {
+                excess--
+            }
+        }
+    }
 }
 
 private fun extractCollectionFace(
@@ -432,6 +449,8 @@ private fun extractCollectionFace(
     if (!(file.isFile && file.length() == standalone.size.toLong())) {
         file.writeBytes(standalone)
     }
+    runCatching { file.setLastModified(System.currentTimeMillis()) }
+    pruneExtractedFonts(dir)
     file
 }.getOrNull()
 
@@ -447,11 +466,11 @@ fun resolveCustomFontFaces(customPath: String, context: Context? = null): List<C
     val pathIsDir = raw.endsWith("/") || (File(raw.removePrefix("file://")).let { it.exists() && it.isDirectory })
     val candidates: List<CustomFontEntry>
     if (pathIsDir) {
-        candidates = ReflowableBookEngine.discoverCustomFonts(context, raw)
+        candidates = CustomFontDiscovery.discoverCustomFonts(context, raw)
     } else {
         val folder = raw.substringBeforeLast('/')
         val base = baseFamilyName(raw.substringAfterLast('/'))
-        val all = ReflowableBookEngine.discoverCustomFonts(context, folder)
+        val all = CustomFontDiscovery.discoverCustomFonts(context, folder)
         val siblings = all.filter { baseFamilyName(it.displayName) == base }
         val self = CustomFontEntry(displayName = base, filePath = raw, formatCss = "truetype")
         candidates = (listOf(self) + siblings.filter { it.filePath != raw }).distinctBy { it.filePath }

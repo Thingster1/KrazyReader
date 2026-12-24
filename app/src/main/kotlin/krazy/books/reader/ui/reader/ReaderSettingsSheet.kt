@@ -55,7 +55,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
-import krazy.books.reader.engine.reflowable.ReflowableBookEngine
+import krazy.books.reader.engine.reflowable.CustomFontDiscovery
 import krazy.books.reader.engine.reflowable.WallpaperPreset
 import krazy.books.reader.model.AnimationSettings
 import krazy.books.reader.model.AudioSettings
@@ -301,7 +301,7 @@ private fun RflSettingsFragment(
 ) {
     val context = LocalContext.current
     val customFonts = remember(rfl.fontsFolderPath, context) {
-        ReflowableBookEngine.discoverCustomFonts(context, rfl.fontsFolderPath)
+        CustomFontDiscovery.discoverCustomFonts(context, rfl.fontsFolderPath)
     }
 
     Row(

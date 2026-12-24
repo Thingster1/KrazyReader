@@ -42,9 +42,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.LibraryAdd
@@ -120,6 +121,7 @@ import androidx.lifecycle.lifecycleScope
 import krazy.books.reader.KrazyApplication
 import krazy.books.reader.R
 import krazy.books.reader.data.db.BookEntity
+import krazy.books.reader.data.db.resolvedSeriesNumber
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.LibraryBgMode
@@ -136,6 +138,7 @@ import krazy.books.reader.services.security.SecurityManager
 import krazy.books.reader.services.sync.CloudSyncManager
 import krazy.books.reader.ui.companion.CompanionOverlay
 import krazy.books.reader.ui.companion.CompanionTab
+import krazy.books.reader.ui.components.BookDescriptionText
 import krazy.books.reader.ui.components.CoverImage
 import krazy.books.reader.ui.components.CrashReportDialog
 import krazy.books.reader.ui.components.KrazyOutlinedChip
@@ -144,6 +147,7 @@ import krazy.books.reader.ui.components.MetadataLinkText
 import krazy.books.reader.ui.components.MetadataShelfField
 import krazy.books.reader.ui.components.PermissionsRequestDialog
 import krazy.books.reader.ui.components.SecurityLockOverlay
+import krazy.books.reader.ui.components.SeriesAndNumberLink
 import krazy.books.reader.ui.components.ShelfLinkQuery
 import krazy.books.reader.ui.components.StorageWalkerFullScreen
 import krazy.books.reader.ui.components.StorageWalkerMode
@@ -151,8 +155,10 @@ import krazy.books.reader.ui.reader.KmcBottomSheet
 import krazy.books.reader.ui.reader.ReaderActivity
 import krazy.books.reader.ui.theme.KrazyTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -205,11 +211,20 @@ class LibraryActivity : FragmentActivity() {
             val extractedPalette by viewModel.extractedPalette.collectAsState()
             val searchQuery by viewModel.searchQuery.collectAsState()
             val activeShelfLink by viewModel.activeShelfLink.collectAsState()
+            val activeStatusFilter by viewModel.activeStatusFilter.collectAsState()
+            val shelfValueCounts by viewModel.shelfValueCounts.collectAsState()
             val activeCustomShelfId by viewModel.activeCustomShelfId.collectAsState()
             val activeGroupDrill by viewModel.activeGroupDrill.collectAsState()
             val showMissingPopup by viewModel.showMissingFilesPopup.collectAsState()
             val isScanning by viewModel.isScanning.collectAsState()
             val statusMessage by viewModel.statusMessage.collectAsState()
+
+            LaunchedEffect(statusMessage) {
+                if (statusMessage != null) {
+                    delay(5000)
+                    viewModel.clearStatus()
+                }
+            }
 
             var pendingCrashLogs by remember { mutableStateOf<List<CrashLog>?>(null) }
             LaunchedEffect(Unit) {
@@ -226,7 +241,15 @@ class LibraryActivity : FragmentActivity() {
                 if (!secSettings.passwordEnabled) unlocked = true
             }
 
-            var showCollectionsRow by remember { mutableStateOf(false) }
+            var showShelfMenu by remember { mutableStateOf(false) }
+            var contextMenuBook by remember { mutableStateOf<BookEntity?>(null) }
+            var infoBookId by remember { mutableStateOf<Long?>(null) }
+            var addToShelfBook by remember { mutableStateOf<BookEntity?>(null) }
+            var deleteConfirmBook by remember { mutableStateOf<BookEntity?>(null) }
+            val addToShelfShelfIds by remember(addToShelfBook?.id) {
+                addToShelfBook?.let { viewModel.observeShelfIdsForBook(it.id) } ?: flowOf(emptyList<Long>())
+            }.collectAsState(initial = emptyList())
+            var batchEditRequest by remember { mutableStateOf<ShelfBatchEditRequest?>(null) }
             var showFoldersPanel by remember { mutableStateOf(false) }
             var showSyncPanel by remember { mutableStateOf(false) }
             var showThemePanel by remember { mutableStateOf(false) }
@@ -239,7 +262,6 @@ class LibraryActivity : FragmentActivity() {
             var editingBook by remember { mutableStateOf<BookEntity?>(null) }
             var showArrangeSortMenu by remember { mutableStateOf(false) }
             var arrangeEditLevel by remember { mutableIntStateOf(1) } // 1 = Parent, 2 = Child
-            var newCollectionName by remember { mutableStateOf("") }
 
             val pickMultipleDictionariesLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenMultipleDocuments()
@@ -330,8 +352,15 @@ class LibraryActivity : FragmentActivity() {
                     showSyncPanel ||
                     showThemePanel ||
                     editingBook != null ||
+                    batchEditRequest != null ||
+                    contextMenuBook != null ||
+                    infoBookId != null ||
+                    addToShelfBook != null ||
+                    deleteConfirmBook != null ||
+                    showShelfMenu ||
                     activeGroupDrill != null ||
                     activeCustomShelfId != null ||
+                    activeStatusFilter != null ||
                     activeShelfLink != null
             ) {
                 when {
@@ -339,6 +368,12 @@ class LibraryActivity : FragmentActivity() {
                     walkerRequest != null -> walkerRequest = null
                     showKmcSheet -> showKmcSheet = false
                     showFabQuickMenu -> showFabQuickMenu = false
+                    batchEditRequest != null -> batchEditRequest = null
+                    contextMenuBook != null -> contextMenuBook = null
+                    infoBookId != null -> infoBookId = null
+                    addToShelfBook != null -> addToShelfBook = null
+                    deleteConfirmBook != null -> deleteConfirmBook = null
+                    showShelfMenu -> showShelfMenu = false
                     editingBook != null -> editingBook = null
                     showCompanion -> showCompanion = false
                     showFoldersPanel -> showFoldersPanel = false
@@ -346,6 +381,7 @@ class LibraryActivity : FragmentActivity() {
                     showThemePanel -> showThemePanel = false
                     activeGroupDrill != null -> viewModel.clearGroupDrill()
                     activeCustomShelfId != null -> viewModel.selectCustomShelf(null)
+                    activeStatusFilter != null -> viewModel.selectStatusShelf(null)
                     activeShelfLink != null -> viewModel.openShelfLink(null)
                 }
             }
@@ -425,14 +461,14 @@ class LibraryActivity : FragmentActivity() {
                             bottomBar = {
                                 LibraryConfigurableBottomBar(
                                     libSettings = libSettings,
-                                    showBooksActive = showCollectionsRow,
+                                    showBooksActive = showShelfMenu,
                                     showFoldersActive = showFoldersPanel,
                                     showSyncActive = showSyncPanel,
                                     showCompanionActive = showCompanion,
                                     showThemeActive = showThemePanel,
                                     onSelectAction = { action ->
                                         when (action) {
-                                            LibraryToolbarAction.BOOKS -> showCollectionsRow = !showCollectionsRow
+                                            LibraryToolbarAction.BOOKS -> showShelfMenu = !showShelfMenu
                                             LibraryToolbarAction.FOLDERS -> showFoldersPanel = true
                                             LibraryToolbarAction.SYNC -> showSyncPanel = true
                                             LibraryToolbarAction.COMPANION -> showCompanion = true
@@ -446,7 +482,6 @@ class LibraryActivity : FragmentActivity() {
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(innerPadding)
-                                    .statusBarsPadding()
                             ) {
                                 // Clean top bar: Books header + KMC + View Mode + single top-right Arrange & Sort dropdown
                                 Row(
@@ -455,27 +490,18 @@ class LibraryActivity : FragmentActivity() {
                                         .padding(horizontal = 16.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    val headerLabel = when {
-                                        activeShelfLink != null -> "${activeShelfLink!!.field.label}: ${activeShelfLink!!.value}"
-                                        activeGroupDrill != null -> activeGroupDrill!!.second ?: activeGroupDrill!!.first ?: "Books"
-                                        activeCustomShelfId != null -> shelves.firstOrNull { it.id == activeCustomShelfId }?.name ?: "Collection"
-                                        else -> "Books"
-                                    }
                                     Text(
-                                        text = headerLabel,
+                                        text = "Krazy Library",
                                         style = MaterialTheme.typography.headlineMedium,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    if (activeShelfLink != null || activeGroupDrill != null || activeCustomShelfId != null) {
+                                    if (activeShelfLink != null || activeStatusFilter != null || activeGroupDrill != null || activeCustomShelfId != null) {
                                         KrazyTooltipIconButton(
                                             tooltip = "Clear active filter",
-                                            onClick = {
-                                                viewModel.openShelfLink(null)
-                                                viewModel.clearGroupDrill()
-                                            },
+                                            onClick = { viewModel.selectAllBooks() },
                                             modifier = Modifier.testTag("clear_books_filter_button")
                                         ) {
                                             Icon(Icons.Default.Close, contentDescription = "Clear filter")
@@ -747,6 +773,51 @@ class LibraryActivity : FragmentActivity() {
                                         .testTag("library_search_input")
                                 )
 
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                val currentShelfLabel = when {
+                                    activeShelfLink != null -> "${activeShelfLink!!.field.label}: ${activeShelfLink!!.value}"
+                                    activeStatusFilter != null -> activeStatusFilter!!.label
+                                    activeCustomShelfId != null -> shelves.firstOrNull { it.id == activeCustomShelfId }?.name ?: "Collection"
+                                    else -> "All Books"
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.Transparent,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                                        .clickable { showShelfMenu = true }
+                                        .testTag("shelf_dropdown_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Workspaces,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = "Shelf: $currentShelfLabel",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Icon(
+                                            Icons.Default.ExpandMore,
+                                            contentDescription = "Open shelves",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -842,49 +913,6 @@ class LibraryActivity : FragmentActivity() {
                                     }
                                 }
 
-                                // Toggleable Books Collections Bar
-                                if (showCollectionsRow) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = Color.Transparent,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                                    ) {
-                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                OutlinedTextField(
-                                                    value = newCollectionName,
-                                                    onValueChange = { newCollectionName = it },
-                                                    placeholder = { Text("New collection name") },
-                                                    singleLine = true,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                Button(onClick = {
-                                                    viewModel.createShelf(newCollectionName)
-                                                    newCollectionName = ""
-                                                }) { Text("Create") }
-                                            }
-                                            Row(
-                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                shelves.forEach { shelf ->
-                                                    KrazyOutlinedChip(
-                                                        label = shelf.name,
-                                                        selected = activeCustomShelfId == shelf.id,
-                                                        onClick = {
-                                                            val next = if (activeCustomShelfId == shelf.id) null else shelf.id
-                                                            viewModel.selectCustomShelf(next)
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
                                 // Books Collection with PullToRefreshBox & 128-batch loading
                                 PullToRefreshBox(
                                     isRefreshing = isScanning,
@@ -915,8 +943,42 @@ class LibraryActivity : FragmentActivity() {
                                             onLoadMoreBatch = viewModel::loadMoreBatch,
                                             onToggleGroupDrill = viewModel::toggleGroupDrill,
                                             onOpenBook = { book -> launchReaderForBook(book) },
-                                            onLongPressBook = { book -> editingBook = book },
+                                            onLongPressBook = { book -> contextMenuBook = book },
                                             onOpenShelf = { link -> viewModel.openShelfLink(link) }
+                                        )
+                                    }
+                                }
+                                    }
+                                    if (showShelfMenu) {
+                                        ShelfMenuSheet(
+                                            activeShelfLink = activeShelfLink,
+                                            activeStatus = activeStatusFilter,
+                                            activeCustomShelfId = activeCustomShelfId,
+                                            shelves = shelves,
+                                            counts = shelfValueCounts,
+                                            onSelectAll = {
+                                                viewModel.selectAllBooks()
+                                                showShelfMenu = false
+                                            },
+                                            onSelectStatus = { status ->
+                                                viewModel.selectStatusShelf(status)
+                                                showShelfMenu = false
+                                            },
+                                            onSelectShelfLink = { link ->
+                                                viewModel.openShelfLink(link)
+                                                showShelfMenu = false
+                                            },
+                                            onSelectCustomShelf = { shelfId ->
+                                                viewModel.selectCustomShelf(shelfId)
+                                                showShelfMenu = false
+                                            },
+                                            onCreateShelf = { name -> viewModel.createShelf(name) },
+                                            onBatchEdit = { request ->
+                                                showShelfMenu = false
+                                                batchEditRequest = request
+                                            },
+                                            onDismiss = { showShelfMenu = false },
+                                            modifier = Modifier.fillMaxSize()
                                         )
                                     }
                                 }
@@ -1158,6 +1220,98 @@ class LibraryActivity : FragmentActivity() {
                             )
                         }
 
+                        contextMenuBook?.let { book ->
+                            BookContextMenu(
+                                book = book,
+                                onDismiss = { contextMenuBook = null },
+                                onBookInfo = {
+                                    contextMenuBook = null
+                                    infoBookId = book.id
+                                },
+                                onEdit = {
+                                    contextMenuBook = null
+                                    editingBook = book
+                                },
+                                onStatusSelected = { status ->
+                                    contextMenuBook = null
+                                    viewModel.updateBookStatus(book.id, status)
+                                },
+                                onAddToShelf = {
+                                    contextMenuBook = null
+                                    addToShelfBook = book
+                                },
+                                onShare = {
+                                    contextMenuBook = null
+                                    shareBook(book)
+                                },
+                                onDelete = {
+                                    contextMenuBook = null
+                                    deleteConfirmBook = book
+                                }
+                            )
+                        }
+
+                        addToShelfBook?.let { book ->
+                            AddToShelfDialog(
+                                bookTitle = book.title,
+                                shelves = shelves,
+                                selectedShelfIds = addToShelfShelfIds.toSet(),
+                                onToggleShelf = { shelfId, checked ->
+                                    viewModel.setBookOnShelf(book.id, shelfId, checked)
+                                },
+                                onCreateShelf = { name ->
+                                    viewModel.createShelfAndAssign(book.id, name)
+                                },
+                                onDone = { addToShelfBook = null },
+                                onDismiss = { addToShelfBook = null }
+                            )
+                        }
+
+                        deleteConfirmBook?.let { book ->
+                            DeleteBookConfirmDialog(
+                                bookTitle = book.title,
+                                onConfirm = {
+                                    deleteConfirmBook = null
+                                    viewModel.deleteBook(book)
+                                },
+                                onDismiss = { deleteConfirmBook = null }
+                            )
+                        }
+
+                        infoBookId?.let { id ->
+                            val liveBook = allBooks.firstOrNull { it.id == id }
+                            if (liveBook != null) {
+                                BookInfoFullScreen(
+                                    book = liveBook,
+                                    onDismiss = { infoBookId = null },
+                                    onOpenShelf = { link ->
+                                        infoBookId = null
+                                        viewModel.openShelfLink(link)
+                                    },
+                                    onStatusSelected = { status ->
+                                        viewModel.updateBookStatus(id, status)
+                                    },
+                                    onEdit = {
+                                        infoBookId = null
+                                        editingBook = liveBook
+                                    }
+                                )
+                            } else if (allBooks.isNotEmpty()) {
+                                LaunchedEffect(id) { infoBookId = null }
+                            }
+                        }
+
+                        batchEditRequest?.let { request ->
+                            ShelfBatchEditDialog(
+                                request = request,
+                                onConfirm = { value ->
+                                    viewModel.applyShelfBatchEdit(request, value)
+                                    batchEditRequest = null
+                                },
+                                onDismiss = { batchEditRequest = null }
+                            )
+                        }
+
                         if (showCompanion) {
                             CompanionOverlay(
                                 isInsideReader = false,
@@ -1365,6 +1519,21 @@ class LibraryActivity : FragmentActivity() {
         startActivity(intent)
     }
 
+    private fun shareBook(book: BookEntity) {
+        val text = buildString {
+            append(book.title)
+            if (book.author.isNotBlank()) append(" by ${book.author}")
+            append("\n")
+            append(book.uriString)
+        }
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, book.title)
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        startActivity(Intent.createChooser(sendIntent, "Share book"))
+    }
+
     companion object {
         const val EXTRA_SHELF_FIELD = "extra_shelf_field"
         const val EXTRA_SHELF_VALUE = "extra_shelf_value"
@@ -1499,9 +1668,9 @@ private fun LibraryBooksCollection(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize().testTag("library_list")
         ) {
-            groupedBooks.forEach { parent ->
+            groupedBooks.forEachIndexed { parentIndex, parent ->
                 if (!parent.title.isNullOrBlank()) {
-                    item(key = "p_${parent.title}") {
+                    item(key = "p_${parentIndex}_${parent.title}") {
                         Text(
                             text = parent.title,
                             style = MaterialTheme.typography.titleMedium,
@@ -1514,9 +1683,9 @@ private fun LibraryBooksCollection(
                         )
                     }
                 }
-                parent.children.forEach { child ->
+                parent.children.forEachIndexed { childIndex, child ->
                     if (!child.title.isNullOrBlank()) {
-                        item(key = "c_${parent.title}_${child.title}") {
+                        item(key = "c_${parentIndex}_${childIndex}_${child.title}") {
                             Text(
                                 text = "${child.title} (${child.books.size})",
                                 style = MaterialTheme.typography.labelLarge,
@@ -1529,7 +1698,10 @@ private fun LibraryBooksCollection(
                             )
                         }
                     }
-                    items(child.books, key = { "${parent.title}_${child.title}_${it.id}" }) { book ->
+                    itemsIndexed(
+                        items = child.books,
+                        key = { bookIndex, book -> "b_${parentIndex}_${childIndex}_${bookIndex}_${book.id}" }
+                    ) { _, book ->
                         LibraryListCard(book, listCoverWidthFraction, onOpenBook, onLongPressBook, onOpenShelf)
                     }
                 }
@@ -1566,9 +1738,9 @@ private fun LibraryBooksCollection(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize().testTag("library_grid")
         ) {
-            groupedBooks.forEach { parent ->
+            groupedBooks.forEachIndexed { parentIndex, parent ->
                 if (!parent.title.isNullOrBlank()) {
-                    item(span = { GridItemSpan(columns) }, key = "gp_${parent.title}") {
+                    item(span = { GridItemSpan(columns) }, key = "gp_${parentIndex}_${parent.title}") {
                         Text(
                             text = parent.title,
                             style = MaterialTheme.typography.titleMedium,
@@ -1581,9 +1753,9 @@ private fun LibraryBooksCollection(
                         )
                     }
                 }
-                parent.children.forEach { child ->
+                parent.children.forEachIndexed { childIndex, child ->
                     if (!child.title.isNullOrBlank()) {
-                        item(span = { GridItemSpan(columns) }, key = "gc_${parent.title}_${child.title}") {
+                        item(span = { GridItemSpan(columns) }, key = "gc_${parentIndex}_${childIndex}_${child.title}") {
                             Text(
                                 text = "${child.title} (${child.books.size})",
                                 style = MaterialTheme.typography.labelLarge,
@@ -1595,7 +1767,10 @@ private fun LibraryBooksCollection(
                             )
                         }
                     }
-                    items(child.books, key = { "${parent.title}_${child.title}_${it.id}" }) { book ->
+                    itemsIndexed(
+                        items = child.books,
+                        key = { bookIndex, book -> "b_${parentIndex}_${childIndex}_${bookIndex}_${book.id}" }
+                    ) { _, book ->
                         LibraryGridCard(book, onOpenBook, onLongPressBook, onOpenShelf)
                     }
                 }
@@ -1634,6 +1809,7 @@ private fun LibraryGridCard(
             uriString = book.uriString,
             format = fmt,
             cacheKey = book.coverCacheKey,
+            coverPath = book.coverPath,
             contentDescription = book.title,
             modifier = Modifier.fillMaxWidth()
         )
@@ -1650,6 +1826,15 @@ private fun LibraryGridCard(
             value = book.author,
             onOpenShelf = onOpenShelf
         )
+        if (book.series.isNotBlank()) {
+            SeriesAndNumberLink(
+                series = book.series,
+                seriesNumber = book.resolvedSeriesNumber(),
+                onOpenShelf = onOpenShelf,
+                label = "",
+                compact = true
+            )
+        }
         if (book.progressFraction > 0f) {
             LinearProgressIndicator(
                 progress = { book.progressFraction.coerceIn(0f, 1f) },
@@ -1683,22 +1868,86 @@ private fun LibraryListCard(
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val dynamicCoverWidth = (maxWidth * coverWidthFraction).coerceIn(52.dp, 190.dp)
+            val showDescription = maxWidth >= 560.dp
+            val showGenre = maxWidth >= 380.dp
+            val showPublisher = maxWidth >= 500.dp
+            val showYear = maxWidth >= 340.dp
             Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 CoverImage(
                     uriString = book.uriString,
                     format = fmt,
                     cacheKey = book.coverCacheKey,
+                    coverPath = book.coverPath,
                     contentDescription = book.title,
                     modifier = Modifier.width(dynamicCoverWidth)
                 )
                 Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(book.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        book.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     MetadataLinkText("", MetadataShelfField.AUTHOR, book.author, onOpenShelf)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(book.format, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        if (book.series.isNotBlank()) MetadataLinkText("Series", MetadataShelfField.SERIES, book.series, onOpenShelf)
-                        if (book.year.isNotBlank()) MetadataLinkText("", MetadataShelfField.YEAR, book.year, onOpenShelf)
+                    if (book.series.isNotBlank()) {
+                        SeriesAndNumberLink(
+                            series = book.series,
+                            seriesNumber = book.resolvedSeriesNumber(),
+                            onOpenShelf = onOpenShelf,
+                            label = "Series",
+                            compact = true
+                        )
+                    }
+                    if (showDescription && book.description.isNotBlank()) {
+                        BookDescriptionText(
+                            markdown = book.description,
+                            maxBlocks = 2,
+                            maxLinesPerBlock = 2,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                    if ((showGenre && book.genre.isNotBlank()) ||
+                        (showPublisher && book.publisher.isNotBlank()) ||
+                        (showYear && book.year.isNotBlank())
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (showGenre && book.genre.isNotBlank()) {
+                                MetadataLinkText(
+                                    label = "",
+                                    field = MetadataShelfField.GENRE,
+                                    value = book.genre,
+                                    onOpenShelf = onOpenShelf,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (showPublisher && book.publisher.isNotBlank()) {
+                                MetadataLinkText(
+                                    label = "",
+                                    field = MetadataShelfField.PUBLISHER,
+                                    value = book.publisher,
+                                    onOpenShelf = onOpenShelf,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (showYear && book.year.isNotBlank()) {
+                                MetadataLinkText(
+                                    label = "",
+                                    field = MetadataShelfField.YEAR,
+                                    value = book.year,
+                                    onOpenShelf = onOpenShelf,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
                     }
                     LinearProgressIndicator(
                         progress = { book.progressFraction.coerceIn(0f, 1f) },

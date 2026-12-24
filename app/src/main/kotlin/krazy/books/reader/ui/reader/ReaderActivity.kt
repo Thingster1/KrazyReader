@@ -64,6 +64,7 @@ import androidx.lifecycle.lifecycleScope
 import krazy.books.reader.KrazyApplication
 import krazy.books.reader.R
 import krazy.books.reader.data.db.BookEntity
+import krazy.books.reader.data.db.BookStatus
 import krazy.books.reader.data.db.BookmarkEntity
 import krazy.books.reader.data.db.ChapterStatEntity
 import krazy.books.reader.data.db.ReadingSessionEntity
@@ -112,6 +113,7 @@ import krazy.books.reader.ui.reader.viewers.ReflowableViewerHost
 import krazy.books.reader.ui.reader.viewers.ReflowableViewerSurface
 import krazy.books.reader.ui.theme.KrazyTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -139,12 +141,18 @@ class ReaderActivity : FragmentActivity() {
     private val currentBookFlow = MutableStateFlow<BookEntity?>(null)
     private val loadingFlow = MutableStateFlow(true)
     private val errorMessageFlow = MutableStateFlow<String?>(null)
+    private val finishedPromptFlow = MutableStateFlow<BookEntity?>(null)
 
+    private var bookObserverJob: Job? = null
     private var originalPdfUri: Uri? = null
     private var reflowTempEpubFile: File? = null
     private val showSaveReflowPromptFlow = MutableStateFlow(false)
     private var sessionStartMs: Long = System.currentTimeMillis()
     private var pagesTurnedInSession: Int = 0
+
+    // Guards against double-recording a reading session (pause/destroy/re-open races).
+    private val sessionRecordingLock = Any()
+    private var sessionRecorded: Boolean = false
 
     private val requestNotificationsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -190,6 +198,7 @@ class ReaderActivity : FragmentActivity() {
             val isLoading by loadingFlow.collectAsState()
             val errorMessage by errorMessageFlow.collectAsState()
             val showSaveReflowPrompt by showSaveReflowPromptFlow.collectAsState()
+            val finishedPrompt by finishedPromptFlow.collectAsState()
 
             val comicSettings by app.settingsRepository.comicSettings.collectAsState()
             val rflSettings by app.settingsRepository.rflSettings.collectAsState()
@@ -305,11 +314,27 @@ class ReaderActivity : FragmentActivity() {
                                 val active = host!!
                                 val locator by active.locatorFlow.collectAsState()
                                 val meta by active.metadataFlow.collectAsState()
+                                val displayMeta = book?.let { b ->
+                                    meta.copy(
+                                        title = b.title,
+                                        author = b.author,
+                                        series = b.series,
+                                        genre = b.genre,
+                                        publisher = b.publisher,
+                                        year = b.year,
+                                        tags = b.tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                                        description = b.description
+                                    )
+                                } ?: meta
                                 val toc by active.tocFlow.collectAsState()
-                                val measuredToc: List<MeasuredTocEntry> = if (active is ReflowableViewerHost) {
-                                    active.measuredTocFlow.collectAsState().value
-                                } else {
-                                    remember(toc) {
+                                // Only subscribe to measurement flows while an overlay actually
+                                // shows them. Background page-count updates must not recompose the
+                                // whole reader (or its WebView host) during page turns.
+                                val showMeasurementFlows = showTocOverlay || showCompanionOverlay
+                                val measuredToc: List<MeasuredTocEntry> = if (showMeasurementFlows) {
+                                    if (active is ReflowableViewerHost) {
+                                        active.measuredTocFlow.collectAsState().value
+                                    } else {
                                         toc.map { entry ->
                                             MeasuredTocEntry(
                                                 entry = entry,
@@ -320,12 +345,15 @@ class ReaderActivity : FragmentActivity() {
                                             )
                                         }
                                     }
-                                }
-                                val chapterMeasurements: List<ChapterMeasurement> = if (active is ReflowableViewerHost) {
-                                    active.chapterMeasurer.measurements.collectAsState().value
                                 } else {
                                     emptyList()
                                 }
+                                val chapterMeasurements: List<ChapterMeasurement> =
+                                    if (showCompanionOverlay && active is ReflowableViewerHost) {
+                                        active.chapterMeasurer.measurements.collectAsState().value
+                                    } else {
+                                        emptyList()
+                                    }
 
                                 // Connect notification & KMC Next/Prev chapter queue callbacks + continuous TTS page-advance
                                 AudioPlayerController.onTtsChapterSwitchCallback = { chapterIdx ->
@@ -455,25 +483,13 @@ class ReaderActivity : FragmentActivity() {
 
                                 // Page count readout badge for ReflowableViewer (zero solid pill fill)
                                 if (active is ReflowableViewerHost) {
-                                    val liveTotalPages by active.chapterMeasurer.totalPages.collectAsState()
-                                    val isMeasuring by active.chapterMeasurer.isMeasuring.collectAsState()
-                                    if (!toolbarsVisible) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(14.dp)
-                                        ) {
-                                            Text(
-                                                text = if (isMeasuring) "Measuring… ${liveTotalPages}p" else "${liveTotalPages}p",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                    }
+                                    ReflowablePageCountBadge(
+                                        host = active,
+                                        toolbarsVisible = toolbarsVisible,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(14.dp)
+                                    )
                                 }
 
                                 // Custom selection context menu bar
@@ -557,7 +573,8 @@ class ReaderActivity : FragmentActivity() {
                                     ReaderTopToolbar(
                                         uriString = book?.uriString ?: intent.data?.toString().orEmpty(),
                                         cacheKey = book?.coverCacheKey.orEmpty(),
-                                        metadata = meta,
+                                        coverPath = book?.coverPath.orEmpty(),
+                                        metadata = displayMeta,
                                         quickStats = stats,
                                         onBack = {
                                             if (reflowTempEpubFile != null) {
@@ -650,18 +667,18 @@ class ReaderActivity : FragmentActivity() {
                                                                 is FxlViewerHost -> active.engine?.extractPageText(locator.pageIndex)
                                                                 else -> null
                                                             }
-                                                            ?: meta.title
+                                                            ?: displayMeta.title
 
                                                         val queue = if (toc.isNotEmpty()) {
                                                             toc.map {
                                                                 TtsChapterItem(
                                                                     chapterIndex = it.locator.chapterIndex,
                                                                     title = it.title,
-                                                                    author = meta.author
+                                                                    author = displayMeta.author
                                                                 )
                                                             }
                                                         } else {
-                                                            listOf(TtsChapterItem(0, meta.title, meta.author))
+                                                            listOf(TtsChapterItem(0, displayMeta.title, displayMeta.author))
                                                         }
                                                         val currentQIdx = queue.indexOfFirst {
                                                             it.chapterIndex == locator.chapterIndex
@@ -670,8 +687,8 @@ class ReaderActivity : FragmentActivity() {
                                                         ensurePostNotificationsRequested()
                                                         AudioPlayerController.startTts(
                                                             context = this@ReaderActivity,
-                                                            title = meta.title,
-                                                            author = meta.author,
+                                                            title = displayMeta.title,
+                                                            author = displayMeta.author,
                                                             rawText = visibleText,
                                                             settings = audioSettings,
                                                             chapterQueue = queue,
@@ -1092,6 +1109,35 @@ class ReaderActivity : FragmentActivity() {
                                 )
                             }
                         }
+
+                        // Finished-but-at-0% prompt on open
+                        finishedPrompt?.let { finishedBook ->
+                            InAppOverlayCard(
+                                title = "Book Marked Finished",
+                                onDismiss = { finishedPromptFlow.value = null }
+                            ) {
+                                Text(
+                                    "\"${finishedBook.title}\" is marked Finished but is at 0% progress. Start reading it again?",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = {
+                                        finishedPromptFlow.value = null
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            app.database.bookDao().updateBookStatus(
+                                                finishedBook.id,
+                                                BookStatus.READING,
+                                                true
+                                            )
+                                        }
+                                    }) { Text("Mark as Reading") }
+                                    OutlinedButton(onClick = { finishedPromptFlow.value = null }) {
+                                        Text("Keep Finished")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1136,10 +1182,37 @@ class ReaderActivity : FragmentActivity() {
                 } ?: throw ReaderException.UnsupportedFormat("Unsupported or unrecognized file format.")
 
                 val dbBook = withContext(Dispatchers.IO) {
-                    if (bookId != null) app.database.bookDao().getBookById(bookId)
-                    else app.libraryScanner.importSingleBook(uri, takePermission = false)
+                    val dao = app.database.bookDao()
+                    var resolved: BookEntity? = null
+                    if (bookId != null) {
+                        resolved = dao.getBookById(bookId)
+                        if (resolved == null) resolved = dao.getBookByUri(uri.toString())
+                    }
+                    if (resolved == null) {
+                        resolved = app.libraryScanner.importSingleBook(uri, takePermission = false)
+                    }
+                    if (resolved != null && !resolved.statusManual &&
+                        resolved.status == BookStatus.TO_BE_READ
+                    ) {
+                        dao.updateBookStatus(resolved.id, BookStatus.READING, false)
+                        resolved = resolved.copy(status = BookStatus.READING)
+                    }
+                    resolved
                 }
                 currentBookFlow.value = dbBook
+                dbBook?.let { resolvedBook ->
+                    observeBookFromDatabase(resolvedBook.id)
+                    if (resolvedBook.status == BookStatus.FINISHED &&
+                        resolvedBook.progressFraction <= 0.001f
+                    ) {
+                        finishedPromptFlow.value = resolvedBook
+                    }
+                }
+                synchronized(sessionRecordingLock) {
+                    sessionRecorded = false
+                }
+                sessionStartMs = System.currentTimeMillis()
+                pagesTurnedInSession = 0
 
                 val savedLocator = dbBook?.nativeLocatorJson?.let {
                     runCatching { json.decodeFromString<Locator>(it) }.getOrNull()
@@ -1164,6 +1237,37 @@ class ReaderActivity : FragmentActivity() {
                 errorMessageFlow.value = e.message ?: getString(R.string.error_corrupt_file)
                 loadingFlow.value = false
             }
+        }
+    }
+
+    private fun observeBookFromDatabase(bookId: Long) {
+        bookObserverJob?.cancel()
+        bookObserverJob = lifecycleScope.launch {
+            app.database.bookDao().observeBookById(bookId).collect { entity ->
+                if (entity != null) {
+                    currentBookFlow.value = entity
+                }
+            }
+        }
+    }
+
+    private fun recordReadingSessionOnce(bookId: Long) {
+        synchronized(sessionRecordingLock) {
+            if (sessionRecorded) return
+            sessionRecorded = true
+        }
+        val pages = pagesTurnedInSession
+        if (pages <= 0) return
+        val duration = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(1000L)
+        app.appScope.launch(Dispatchers.IO) {
+            app.database.companionDao().insertReadingSession(
+                ReadingSessionEntity(
+                    bookId = bookId,
+                    startedAt = sessionStartMs,
+                    durationMs = duration,
+                    pagesTurned = pages
+                )
+            )
         }
     }
 
@@ -1336,7 +1440,23 @@ class ReaderActivity : FragmentActivity() {
         )
     }
 
-    private fun persistPosition(host: ActiveViewerHost) {
+    private var persistPositionJob: Job? = null
+
+    private fun persistPosition(host: ActiveViewerHost, immediate: Boolean = false) {
+        if (immediate) {
+            persistPositionJob?.cancel()
+            persistPositionJob = null
+            persistPositionNow(host)
+            return
+        }
+        persistPositionJob?.cancel()
+        persistPositionJob = lifecycleScope.launch {
+            delay(1500)
+            persistPositionNow(host)
+        }
+    }
+
+    private fun persistPositionNow(host: ActiveViewerHost) {
         val book = currentBookFlow.value ?: return
         val loc = host.currentLocator()
         val meta = host.metadataFlow.value
@@ -1389,29 +1509,23 @@ class ReaderActivity : FragmentActivity() {
 
     override fun onPause() {
         super.onPause()
-        activeHostFlow.value?.let { persistPosition(it) }
+        activeHostFlow.value?.let { persistPosition(it, immediate = true) }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        activeHostFlow.value?.trimMemory(level)
     }
 
     override fun onDestroy() {
         AudioPlayerController.onTtsChapterSwitchCallback = null
         AudioPlayerController.onTtsPageFinishedCallback = null
         activeHostFlow.value?.let { host ->
-            persistPosition(host)
-            val bId = currentBookFlow.value?.id
-            if (bId != null && pagesTurnedInSession > 0) {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    app.database.companionDao().insertReadingSession(
-                        ReadingSessionEntity(
-                            bookId = bId,
-                            startedAt = sessionStartMs,
-                            durationMs = 1000L,
-                            pagesTurned = pagesTurnedInSession
-                        )
-                    )
-                }
-            }
+            persistPosition(host, immediate = true)
+            currentBookFlow.value?.id?.let { bId -> recordReadingSessionOnce(bId) }
             host.release()
         }
+        bookObserverJob?.cancel()
         reflowTempEpubFile?.let { tmp ->
             reflowTempEpubFile = null
             app.appScope.launch {
@@ -1497,5 +1611,29 @@ private fun RecoverableErrorView(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ReflowablePageCountBadge(
+    host: ReflowableViewerHost,
+    toolbarsVisible: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (toolbarsVisible) return
+    val liveTotalPages by host.chapterMeasurer.totalPages.collectAsState()
+    val isMeasuring by host.chapterMeasurer.isMeasuring.collectAsState()
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = modifier
+    ) {
+        Text(
+            text = if (isMeasuring) "Measuring… ${liveTotalPages}p" else "${liveTotalPages}p",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+        )
     }
 }

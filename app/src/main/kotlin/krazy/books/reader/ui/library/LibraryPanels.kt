@@ -63,7 +63,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import krazy.books.reader.data.db.BookEntity
@@ -71,7 +73,7 @@ import krazy.books.reader.data.db.FormatCountTuple
 import krazy.books.reader.data.db.ShelfEntity
 import krazy.books.reader.data.db.WatchedFolderEntity
 import krazy.books.reader.engine.reflowable.ContrastAndTexture
-import krazy.books.reader.engine.reflowable.ReflowableBookEngine
+import krazy.books.reader.engine.reflowable.CustomFontDiscovery
 import krazy.books.reader.engine.reflowable.WallpaperPreset
 import krazy.books.reader.model.LibraryBgMode
 import krazy.books.reader.model.LibrarySettings
@@ -86,6 +88,7 @@ import krazy.books.reader.ui.components.KrazyOutlinedChip
 import krazy.books.reader.ui.components.ThemePaletteControls
 import krazy.books.reader.ui.components.ThemeScopeSelector
 import krazy.books.reader.ui.components.WallpaperTileGridPicker
+import krazy.books.reader.ui.components.wrapDescriptionParagraphs
 import java.io.File
 import java.util.Locale
 
@@ -152,7 +155,7 @@ fun FolderWatcherFullScreenView(
     BackHandler { onDismiss() }
 
     val discoveredFonts = remember(rflSettings.fontsFolderPath) {
-        ReflowableBookEngine.discoverCustomFonts(rflSettings.fontsFolderPath)
+        CustomFontDiscovery.discoverCustomFonts(rflSettings.fontsFolderPath)
     }
 
     Surface(
@@ -638,10 +641,12 @@ fun MetadataEditorPanel(
     var title by remember(book) { mutableStateOf(book.title) }
     var author by remember(book) { mutableStateOf(book.author) }
     var series by remember(book) { mutableStateOf(book.series) }
+    var seriesNumber by remember(book) { mutableStateOf(book.seriesNumber) }
     var genre by remember(book) { mutableStateOf(book.genre) }
     var publisher by remember(book) { mutableStateOf(book.publisher) }
     var year by remember(book) { mutableStateOf(book.year) }
     var tags by remember(book) { mutableStateOf(book.tagsCsv) }
+    var description by remember(book) { mutableStateOf(TextFieldValue(book.description)) }
 
     InAppModalShell(title = "Edit Metadata & KOReader .sdr", onDismiss = onDismiss) {
         Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -649,6 +654,7 @@ fun MetadataEditorPanel(
             OutlinedTextField(value = author, onValueChange = { author = it }, label = { Text("Author") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = series, onValueChange = { series = it }, label = { Text("Series") }, singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(value = seriesNumber, onValueChange = { seriesNumber = it }, label = { Text("Series #") }, singleLine = true, modifier = Modifier.weight(0.45f))
                 OutlinedTextField(value = year, onValueChange = { year = it }, label = { Text("Year") }, singleLine = true, modifier = Modifier.weight(0.6f))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -656,6 +662,47 @@ fun MetadataEditorPanel(
                 OutlinedTextField(value = publisher, onValueChange = { publisher = it }, label = { Text("Publisher") }, singleLine = true, modifier = Modifier.weight(1f))
             }
             OutlinedTextField(value = tags, onValueChange = { tags = it }, label = { Text("Tags (comma-separated)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+
+            Text("Description", style = MaterialTheme.typography.labelMedium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { description = applyDescriptionStyle(description, DescriptionStyle.H1) },
+                    modifier = Modifier.testTag("desc_style_h1")
+                ) { Text("H1") }
+                OutlinedButton(
+                    onClick = { description = applyDescriptionStyle(description, DescriptionStyle.H2) },
+                    modifier = Modifier.testTag("desc_style_h2")
+                ) { Text("H2") }
+                OutlinedButton(
+                    onClick = { description = applyDescriptionStyle(description, DescriptionStyle.H3) },
+                    modifier = Modifier.testTag("desc_style_h3")
+                ) { Text("H3") }
+                OutlinedButton(
+                    onClick = { description = applyDescriptionStyle(description, DescriptionStyle.BOLD) },
+                    modifier = Modifier.testTag("desc_style_bold")
+                ) { Text("Bold") }
+                OutlinedButton(
+                    onClick = { description = applyDescriptionStyle(description, DescriptionStyle.NORMAL) },
+                    modifier = Modifier.testTag("desc_style_normal")
+                ) { Text("Normal") }
+                OutlinedButton(
+                    onClick = { description = applyDescriptionStyle(description, DescriptionStyle.ITALIC) },
+                    modifier = Modifier.testTag("desc_style_italic")
+                ) { Text("Italic") }
+            }
+            OutlinedTextField(
+                value = description,
+                onValueChange = { description = it },
+                label = { Text("Description (HTML)") },
+                minLines = 3,
+                maxLines = 8,
+                modifier = Modifier.fillMaxWidth().testTag("desc_editor_input")
+            )
 
             if (shelves.isNotEmpty()) {
                 Text("Add to Books Collection", style = MaterialTheme.typography.labelMedium)
@@ -673,10 +720,12 @@ fun MetadataEditorPanel(
                             title = title.ifBlank { book.title },
                             author = author.ifBlank { "Unknown Author" },
                             series = series,
+                            seriesNumber = seriesNumber,
                             genre = genre,
                             publisher = publisher,
                             year = year,
-                            tagsCsv = tags
+                            tagsCsv = tags,
+                            description = wrapDescriptionParagraphs(description.text)
                         )
                     )
                     onDismiss()
@@ -694,6 +743,59 @@ fun MetadataEditorPanel(
             }
         }
     }
+}
+
+private enum class DescriptionStyle { H1, H2, H3, BOLD, ITALIC, NORMAL }
+
+private fun applyDescriptionStyle(value: TextFieldValue, style: DescriptionStyle): TextFieldValue {
+    val text = value.text
+    val selStart = value.selection.min.coerceIn(0, text.length)
+    val selEnd = value.selection.max.coerceIn(0, text.length)
+
+    if (style == DescriptionStyle.BOLD || style == DescriptionStyle.ITALIC) {
+        val open = if (style == DescriptionStyle.BOLD) "<b>" else "<i>"
+        val close = if (style == DescriptionStyle.BOLD) "</b>" else "</i>"
+        return if (selStart != selEnd) {
+            val selected = text.substring(selStart, selEnd)
+            val newText = text.substring(0, selStart) + open + selected + close + text.substring(selEnd)
+            TextFieldValue(
+                newText,
+                TextRange(selStart + open.length, selEnd + open.length)
+            )
+        } else {
+            val newText = text.substring(0, selStart) + open + close + text.substring(selStart)
+            TextFieldValue(newText, TextRange(selStart + open.length))
+        }
+    }
+
+    val lineStart = if (selStart == 0) 0 else text.lastIndexOf('\n', selStart - 1).let { if (it < 0) 0 else it + 1 }
+    val lineEnd = text.indexOf('\n', selEnd).let { if (it < 0) text.length else it }
+    val line = text.substring(lineStart, lineEnd)
+    val trimmed = line.trim()
+    val newLine = when (style) {
+        DescriptionStyle.H1, DescriptionStyle.H2, DescriptionStyle.H3 -> {
+            val level = when (style) {
+                DescriptionStyle.H1 -> 1
+                DescriptionStyle.H2 -> 2
+                else -> 3
+            }
+            val inner = trimmed
+                .replace(Regex("^<(?:h[1-6]|p|div)[^>]*>\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s*</(?:h[1-6]|p|div)>$", RegexOption.IGNORE_CASE), "")
+            "<h$level>$inner</h$level>"
+        }
+        DescriptionStyle.NORMAL -> trimmed.replace(
+            Regex("<\\s*/?\\s*(?:h[1-6]|p|div|b|strong|i|em|u|s|strike|del)\\b[^>]*>", RegexOption.IGNORE_CASE),
+            ""
+        )
+        else -> line
+    }
+    val newText = text.substring(0, lineStart) + newLine + text.substring(lineEnd)
+    val delta = newLine.length - line.length
+    val upper = lineStart + newLine.length
+    val newStart = (selStart + delta).coerceIn(lineStart.coerceAtMost(upper), upper)
+    val newEnd = (selEnd + delta).coerceIn(newStart, upper)
+    return TextFieldValue(newText, TextRange(newStart, newEnd))
 }
 
 @Composable

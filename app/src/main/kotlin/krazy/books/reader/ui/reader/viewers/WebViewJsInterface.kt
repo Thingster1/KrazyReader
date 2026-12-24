@@ -20,9 +20,10 @@ class WebViewJsInterface(
     private val onLink: (String) -> Unit,
     private val onTapAction: (String) -> Unit = {},
     private val onSwipeAction: (String) -> Unit = {},
-    private val onSubPageChangedCallback: (Int, Int) -> Unit = { _, _ -> },
+    private val onSubPageChangedCallback: (Int, Int, Int) -> Unit = { _, _, _ -> },
     private val onSelectionBounds: (android.graphics.RectF) -> Unit = {},
-    private val onThemeRequestCallback: () -> Unit = {}
+    private val onThemeRequestCallback: () -> Unit = {},
+    private val onChapterReadyCallback: (Int) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -54,8 +55,13 @@ class WebViewJsInterface(
     }
 
     @JavascriptInterface
-    fun onSubPageChanged(pageIndex: Int, totalPages: Int) {
-        mainHandler.post { onSubPageChangedCallback(pageIndex, totalPages) }
+    fun onSubPageChanged(pageIndex: Int, totalPages: Int, generation: Int) {
+        mainHandler.post { onSubPageChangedCallback(pageIndex, totalPages, generation) }
+    }
+
+    @JavascriptInterface
+    fun onChapterReady(generation: Int) {
+        mainHandler.post { onChapterReadyCallback(generation) }
     }
 
     @JavascriptInterface

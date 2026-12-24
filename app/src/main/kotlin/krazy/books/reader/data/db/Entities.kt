@@ -5,6 +5,19 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+enum class BookStatus {
+    TO_BE_READ,
+    READING,
+    FINISHED;
+
+    val label: String
+        get() = when (this) {
+            TO_BE_READ -> "To Be Read"
+            READING -> "Reading"
+            FINISHED -> "Finished"
+        }
+}
+
 @Entity(
     tableName = "books",
     indices = [
@@ -12,7 +25,8 @@ import androidx.room.PrimaryKey
         Index(value = ["author"]),
         Index(value = ["series"]),
         Index(value = ["genre"]),
-        Index(value = ["format"])
+        Index(value = ["format"]),
+        Index(value = ["status"])
     ]
 )
 data class BookEntity(
@@ -23,13 +37,18 @@ data class BookEntity(
     val title: String,
     val author: String = "Unknown Author",
     val series: String = "",
+    val seriesNumber: String = "",
     val genre: String = "",
     val publisher: String = "",
     val year: String = "",
     val tagsCsv: String = "",
+    val description: String = "",
     val format: String,
+    val status: BookStatus = BookStatus.TO_BE_READ,
+    val statusManual: Boolean = false,
     val fileSizeBytes: Long = 0L,
     val coverCacheKey: String = "",
+    val coverPath: String = "",
     val progressFraction: Float = 0f,
     val nativeLocatorJson: String = "{}",
     val readingTimeMs: Long = 0L,
@@ -44,6 +63,22 @@ data class BookEntity(
     val timeAddedLibrary: Long = System.currentTimeMillis(),
     val timeAddedDevice: Long = System.currentTimeMillis()
 )
+
+private val SERIES_HASH_NUMBER_REGEX = Regex(
+    """(?:#|book\s*|bk\.?\s*|vol(?:ume)?\.?\s*)(\d+(?:\.\d+)?)""",
+    RegexOption.IGNORE_CASE
+)
+private val SERIES_TRAILING_NUMBER_REGEX = Regex("""\s+(\d+(?:\.\d+)?)\s*$""")
+
+fun BookEntity.resolvedSeriesNumber(): String {
+    val direct = seriesNumber.trim()
+    if (direct.isNotEmpty()) return direct
+    SERIES_HASH_NUMBER_REGEX.findAll(series).lastOrNull()?.groupValues?.getOrNull(1)?.let { return it }
+    SERIES_TRAILING_NUMBER_REGEX.find(series.trim())?.groupValues?.getOrNull(1)?.let { return it }
+    return ""
+}
+
+fun BookEntity.seriesGroupName(): String = series.trim().ifBlank { "Standalone" }
 
 @Entity(tableName = "shelves")
 data class ShelfEntity(

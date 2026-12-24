@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -12,6 +13,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -45,9 +47,11 @@ fun MetadataLinkText(
     field: MetadataShelfField,
     value: String,
     onOpenShelf: (ShelfLinkQuery) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     if (value.isBlank()) return
+    val baseModifier = if (compact) modifier else modifier.minimumInteractiveComponentSize()
     Text(
         text = if (label.isBlank()) value else "$label: $value",
         style = MaterialTheme.typography.bodyMedium.copy(
@@ -57,12 +61,57 @@ fun MetadataLinkText(
         ),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = modifier
-            .minimumInteractiveComponentSize()
+        modifier = baseModifier
             .clickable { onOpenShelf(ShelfLinkQuery(field, value)) }
-            .padding(vertical = 2.dp)
+            .padding(vertical = if (compact) 1.dp else 2.dp)
             .testTag("shelf_link_${field.name.lowercase()}")
     )
+}
+
+@Composable
+fun SeriesAndNumberLink(
+    series: String,
+    seriesNumber: String,
+    onOpenShelf: (ShelfLinkQuery) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String = "Series",
+    compact: Boolean = false,
+    showStandaloneWhenMissing: Boolean = false
+) {
+    if (series.isBlank()) {
+        if (showStandaloneWhenMissing) {
+            Text(
+                text = "Standalone",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = modifier
+            )
+        }
+        return
+    }
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        MetadataLinkText(
+            label = label,
+            field = MetadataShelfField.SERIES,
+            value = series,
+            onOpenShelf = onOpenShelf,
+            modifier = Modifier.weight(1f, fill = false),
+            compact = compact
+        )
+        if (seriesNumber.isNotBlank()) {
+            Text(
+                text = "#$seriesNumber",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

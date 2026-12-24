@@ -2,11 +2,13 @@ package krazy.books.reader.engine.reflowable
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import krazy.books.reader.engine.common.BoundedStreams
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ReaderException
+import krazy.libmobi.MobiHeaderReader
 import krazy.libmobi.MobiNative
 import java.io.File
 
@@ -17,6 +19,7 @@ import java.io.File
 object MobiParser {
 
     private const val TAG = "MobiParser"
+    private const val MAX_COVER_BYTES = 32L * 1024 * 1024
 
     data class MobiMetadataResult(
         val metadata: BookMetadata,
@@ -35,14 +38,75 @@ object MobiParser {
         resolver: ContentResolver,
         uri: Uri,
         fallbackName: String,
-        cacheDir: File
+        cacheDir: File,
+        includeCover: Boolean = true
     ): MobiMetadataResult {
+        readHeaderMetadata(resolver, uri, fallbackName, includeCover)?.let { return it }
         val (file, spooled) = materialize(resolver, uri, cacheDir)
-        val coverFile = File.createTempFile("mobi_cover_", ".img", cacheDir)
+        try {
+            MobiHeaderReader.read(file, includeCover)?.let { header ->
+                return header.toResult(fallbackName)
+            }
+            return extractMetadataWithLibmobi(file, fallbackName, cacheDir, includeCover)
+        } finally {
+            if (spooled) runCatching { file.delete() }
+        }
+    }
+
+    private fun readHeaderMetadata(
+        resolver: ContentResolver,
+        uri: Uri,
+        fallbackName: String,
+        includeCover: Boolean
+    ): MobiMetadataResult? {
+        val header = runCatching {
+            if (uri.scheme == "file") {
+                val path = uri.path
+                if (!path.isNullOrBlank()) {
+                    val file = File(path)
+                    if (file.isFile) {
+                        return@runCatching MobiHeaderReader.read(file, includeCover)
+                    }
+                }
+            }
+            resolver.openFileDescriptor(uri, "r")?.let { descriptor ->
+                ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+                    MobiHeaderReader.read(input.channel, includeCover)
+                }
+            }
+        }.getOrNull() ?: return null
+
+        return header.toResult(fallbackName)
+    }
+
+    private fun MobiHeaderReader.Metadata.toResult(fallbackName: String): MobiMetadataResult =
+        MobiMetadataResult(
+            metadata = BookMetadata(
+                title = title.ifBlank { fallbackName },
+                author = author.ifBlank { "Unknown Author" },
+                publisher = publisher,
+                genre = subject,
+                year = date.yearOrEmpty(),
+                description = description,
+                language = language,
+                format = BookFormat.MOBI
+            ),
+            coverBytes = cover
+        )
+
+    private fun extractMetadataWithLibmobi(
+        file: File,
+        fallbackName: String,
+        cacheDir: File,
+        includeCover: Boolean
+    ): MobiMetadataResult {
+        val coverFile = if (includeCover) File.createTempFile("mobi_cover_", ".img", cacheDir) else null
         try {
             MobiNative(file).use { book ->
                 val m = book.metadata(coverFile)
-                val coverBytes = coverFile.takeIf { it.length() > 0L }?.readBytes()
+                val coverBytes = coverFile
+                    ?.takeIf { it.length() in 1..MAX_COVER_BYTES }
+                    ?.readBytes()
                 return MobiMetadataResult(
                     metadata = BookMetadata(
                         title = m.title.ifBlank { fallbackName },
@@ -72,8 +136,7 @@ object MobiParser {
                 t
             )
         } finally {
-            runCatching { coverFile.delete() }
-            if (spooled) runCatching { file.delete() }
+            coverFile?.let { runCatching { it.delete() } }
         }
     }
 
