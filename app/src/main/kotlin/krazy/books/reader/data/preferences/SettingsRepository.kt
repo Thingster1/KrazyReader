@@ -1,6 +1,5 @@
 package krazy.books.reader.data.preferences
 
-
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -20,20 +19,32 @@ import krazy.books.reader.model.SecuritySettings
 import krazy.books.reader.model.SvgSettings
 import krazy.books.reader.model.ToolbarSettings
 import krazy.books.reader.model.XpsSettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-
+import kotlinx.serialization.serializer
+import java.util.concurrent.ConcurrentHashMap
 
 private val Context.krazyDataStore: DataStore<Preferences> by preferencesDataStore(name = "krazy_settings")
 
-
+/**
+ * KOReader-style settings store: values live in memory as StateFlows, are loaded from DataStore
+ * exactly once, and are written back through a single coalesced, serialized persistence path.
+ * UI reads therefore never wait on DataStore re-decoding every key on every change.
+ */
 class SettingsRepository(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json {
@@ -41,6 +52,19 @@ class SettingsRepository(private val context: Context) {
         encodeDefaults = true
     }
 
+    private class Holder<T>(
+        val key: Preferences.Key<String>,
+        val defaultValue: T,
+        val serializer: KSerializer<T>,
+        val persistDefault: Boolean
+    ) {
+        val flow = MutableStateFlow(defaultValue)
+
+        @Volatile
+        var dirty: Boolean = false
+        var persistJob: Job? = null
+        val mutex = Mutex()
+    }
 
     private object Keys {
         val COMIC = stringPreferencesKey("comic_settings")
@@ -58,26 +82,45 @@ class SettingsRepository(private val context: Context) {
         val READER_THEME = stringPreferencesKey("reader_theme_settings")
     }
 
-
-    private inline fun <reified T> observePref(
-        key: Preferences.Key<String>,
-        crossinline defaultProvider: () -> T
-    ): StateFlow<T> {
-        return context.krazyDataStore.data
-            .map { prefs ->
-                val raw = prefs[key]
-                if (raw.isNullOrBlank()) defaultProvider()
-                else runCatching { json.decodeFromString<T>(raw) }.getOrElse { defaultProvider() }
-            }
-            .stateIn(scope, SharingStarted.Eagerly, defaultProvider())
-    }
+    private val holders = ConcurrentHashMap<Preferences.Key<String>, Holder<*>>()
+    private val loaders = mutableListOf<suspend (Preferences) -> Unit>()
+    private val loaded = CompletableDeferred<Unit>()
 
     private fun normalizeAnimationJson(raw: String): String =
         raw.replace(Regex("\"push\"", RegexOption.IGNORE_CASE), "\"SLIDE\"")
 
+    private fun <T> customPref(
+        key: Preferences.Key<String>,
+        defaultValue: T,
+        serializer: KSerializer<T>,
+        decode: (Preferences) -> T,
+        persistDefault: Boolean = false
+    ): MutableStateFlow<T> {
+        val holder = Holder(key, defaultValue, serializer, persistDefault)
+        holders[key] = holder
+        loaders += { prefs ->
+            if (!holder.dirty) holder.flow.value = decode(prefs)
+        }
+        return holder.flow
+    }
 
-    // ---- Reader-only settings, migrated from rfl_settings / toolbar_settings until first write ----
-
+    private inline fun <reified T> memoryPref(
+        key: Preferences.Key<String>,
+        crossinline defaultProvider: () -> T
+    ): MutableStateFlow<T> {
+        val ser = serializer<T>()
+        return customPref(
+            key = key,
+            defaultValue = defaultProvider(),
+            serializer = ser,
+            decode = { prefs ->
+                val raw = prefs[key]
+                if (raw.isNullOrBlank()) defaultProvider()
+                else runCatching { json.decodeFromString(ser, raw) }.getOrElse { defaultProvider() }
+            },
+            persistDefault = false
+        )
+    }
 
     private fun readPageBg(prefs: Preferences): ReaderPageBackgroundSettings {
         prefs[Keys.READER_PAGE_BG]?.takeIf { it.isNotBlank() }?.let { raw ->
@@ -89,7 +132,6 @@ class SettingsRepository(private val context: Context) {
         return legacy?.let(ReaderPageBackgroundSettings::fromLegacy) ?: ReaderPageBackgroundSettings()
     }
 
-
     private fun readTheme(prefs: Preferences): ReaderThemeSettings {
         prefs[Keys.READER_THEME]?.takeIf { it.isNotBlank() }?.let { raw ->
             runCatching { json.decodeFromString<ReaderThemeSettings>(raw) }.getOrNull()?.let { return it }
@@ -100,125 +142,145 @@ class SettingsRepository(private val context: Context) {
         return legacy?.let(ReaderThemeSettings::fromLegacy) ?: ReaderThemeSettings()
     }
 
+    val readerPageBackground: StateFlow<ReaderPageBackgroundSettings> = customPref(
+        key = Keys.READER_PAGE_BG,
+        defaultValue = ReaderPageBackgroundSettings(),
+        serializer = serializer<ReaderPageBackgroundSettings>(),
+        decode = { readPageBg(it) },
+        persistDefault = true
+    )
 
-    val readerPageBackground: StateFlow<ReaderPageBackgroundSettings> =
-        context.krazyDataStore.data.map { readPageBg(it) }
-            .stateIn(scope, SharingStarted.Eagerly, ReaderPageBackgroundSettings())
+    val readerTheme: StateFlow<ReaderThemeSettings> = customPref(
+        key = Keys.READER_THEME,
+        defaultValue = ReaderThemeSettings(),
+        serializer = serializer<ReaderThemeSettings>(),
+        decode = { readTheme(it) },
+        persistDefault = true
+    )
 
+    val comicSettings: StateFlow<ComicSettings> = memoryPref(Keys.COMIC) { ComicSettings() }
+    val rflSettings: StateFlow<RflSettings> = memoryPref(Keys.RFL) { RflSettings() }
+    val animationSettings: StateFlow<AnimationSettings> = customPref(
+        key = Keys.ANIMATION,
+        defaultValue = AnimationSettings(),
+        serializer = serializer<AnimationSettings>(),
+        decode = { prefs ->
+            val raw = prefs[Keys.ANIMATION]
+            if (raw.isNullOrBlank()) AnimationSettings()
+            else runCatching {
+                json.decodeFromString<AnimationSettings>(normalizeAnimationJson(raw))
+            }.getOrElse { AnimationSettings() }
+        },
+        persistDefault = false
+    )
+    val pdfSettings: StateFlow<PdfSettings> = memoryPref(Keys.PDF) { PdfSettings() }
+    val djvuSettings: StateFlow<DjvuSettings> = memoryPref(Keys.DJVU) { DjvuSettings() }
+    val xpsSettings: StateFlow<XpsSettings> = memoryPref(Keys.XPS) { XpsSettings() }
+    val svgSettings: StateFlow<SvgSettings> = memoryPref(Keys.SVG) { SvgSettings() }
+    val audioSettings: StateFlow<AudioSettings> = memoryPref(Keys.AUDIO) { AudioSettings() }
+    val toolbarSettings: StateFlow<ToolbarSettings> = memoryPref(Keys.TOOLBAR) { ToolbarSettings() }
+    val securitySettings: StateFlow<SecuritySettings> = memoryPref(Keys.SECURITY) { SecuritySettings() }
+    val librarySettings: StateFlow<LibrarySettings> = memoryPref(Keys.LIBRARY) { LibrarySettings() }
 
-    val readerTheme: StateFlow<ReaderThemeSettings> =
-        context.krazyDataStore.data.map { readTheme(it) }
-            .stateIn(scope, SharingStarted.Eagerly, ReaderThemeSettings())
+    // Load all persisted values exactly once. Updates arriving before this completes are marked
+    // dirty and are not overwritten by the loader.
+    private val loadJob: Job = scope.launch {
+        try {
+            val prefs = context.krazyDataStore.data.first()
+            loaders.forEach { it(prefs) }
+        } catch (_: Throwable) {
+            // Keep in-memory defaults if storage cannot be read.
+        } finally {
+            loaded.complete(Unit)
+        }
+    }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> holder(key: Preferences.Key<String>): Holder<T> =
+        holders[key] as Holder<T>
+
+    private suspend fun <T> updateHolder(
+        holder: Holder<T>,
+        transform: (T) -> T
+    ) {
+        loaded.await()
+        holder.dirty = true
+        holder.flow.update { transform(it) }
+        schedulePersist(holder)
+    }
+
+    private fun <T> schedulePersist(holder: Holder<T>) {
+        synchronized(holder) {
+            holder.persistJob?.cancel()
+            holder.persistJob = scope.launch {
+                delay(PERSIST_DEBOUNCE_MS)
+                holder.mutex.withLock {
+                    val value = holder.flow.value
+                    context.krazyDataStore.edit { prefs ->
+                        if (!holder.persistDefault && value == holder.defaultValue) {
+                            prefs.remove(holder.key)
+                        } else {
+                            prefs[holder.key] = json.encodeToString(holder.serializer, value)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun updateReaderPageBackground(transform: (ReaderPageBackgroundSettings) -> ReaderPageBackgroundSettings) {
-        context.krazyDataStore.edit { prefs ->
-            prefs[Keys.READER_PAGE_BG] = json.encodeToString(transform(readPageBg(prefs)))
-        }
+        updateHolder(holder(Keys.READER_PAGE_BG), transform)
     }
-
 
     suspend fun updateReaderTheme(transform: (ReaderThemeSettings) -> ReaderThemeSettings) {
-        context.krazyDataStore.edit { prefs ->
-            prefs[Keys.READER_THEME] = json.encodeToString(transform(readTheme(prefs)))
-        }
+        updateHolder(holder(Keys.READER_THEME), transform)
     }
-
-
-    val comicSettings: StateFlow<ComicSettings> = observePref(Keys.COMIC) { ComicSettings() }
-    val rflSettings: StateFlow<RflSettings> = observePref(Keys.RFL) { RflSettings() }
-    val animationSettings: StateFlow<AnimationSettings> =
-        context.krazyDataStore.data
-            .map { prefs ->
-                val raw = prefs[Keys.ANIMATION]
-                if (raw.isNullOrBlank()) AnimationSettings()
-                else runCatching {
-                    json.decodeFromString<AnimationSettings>(normalizeAnimationJson(raw))
-                }.getOrElse { AnimationSettings() }
-            }
-            .stateIn(scope, SharingStarted.Eagerly, AnimationSettings())
-    val pdfSettings: StateFlow<PdfSettings> = observePref(Keys.PDF) { PdfSettings() }
-    val djvuSettings: StateFlow<DjvuSettings> = observePref(Keys.DJVU) { DjvuSettings() }
-    val xpsSettings: StateFlow<XpsSettings> = observePref(Keys.XPS) { XpsSettings() }
-    val svgSettings: StateFlow<SvgSettings> = observePref(Keys.SVG) { SvgSettings() }
-    val audioSettings: StateFlow<AudioSettings> = observePref(Keys.AUDIO) { AudioSettings() }
-    val toolbarSettings: StateFlow<ToolbarSettings> = observePref(Keys.TOOLBAR) { ToolbarSettings() }
-    val securitySettings: StateFlow<SecuritySettings> = observePref(Keys.SECURITY) { SecuritySettings() }
-    val librarySettings: StateFlow<LibrarySettings> = observePref(Keys.LIBRARY) { LibrarySettings() }
-
 
     suspend fun updateComicSettings(transform: (ComicSettings) -> ComicSettings) {
-        updatePref(Keys.COMIC, { ComicSettings() }, transform)
+        updateHolder(holder(Keys.COMIC), transform)
     }
-
 
     suspend fun updateRflSettings(transform: (RflSettings) -> RflSettings) {
-        updatePref(Keys.RFL, { RflSettings() }, transform)
+        updateHolder(holder(Keys.RFL), transform)
     }
-
 
     suspend fun updateAnimationSettings(transform: (AnimationSettings) -> AnimationSettings) {
-        context.krazyDataStore.edit { prefs ->
-            val current = prefs[Keys.ANIMATION]?.let { raw ->
-                runCatching {
-                    json.decodeFromString<AnimationSettings>(normalizeAnimationJson(raw))
-                }.getOrNull()
-            } ?: AnimationSettings()
-            prefs[Keys.ANIMATION] = json.encodeToString(transform(current))
-        }
+        updateHolder(holder(Keys.ANIMATION), transform)
     }
-
 
     suspend fun updatePdfSettings(transform: (PdfSettings) -> PdfSettings) {
-        updatePref(Keys.PDF, { PdfSettings() }, transform)
+        updateHolder(holder(Keys.PDF), transform)
     }
-
 
     suspend fun updateDjvuSettings(transform: (DjvuSettings) -> DjvuSettings) {
-        updatePref(Keys.DJVU, { DjvuSettings() }, transform)
+        updateHolder(holder(Keys.DJVU), transform)
     }
-
 
     suspend fun updateXpsSettings(transform: (XpsSettings) -> XpsSettings) {
-        updatePref(Keys.XPS, { XpsSettings() }, transform)
+        updateHolder(holder(Keys.XPS), transform)
     }
-
 
     suspend fun updateSvgSettings(transform: (SvgSettings) -> SvgSettings) {
-        updatePref(Keys.SVG, { SvgSettings() }, transform)
+        updateHolder(holder(Keys.SVG), transform)
     }
-
 
     suspend fun updateAudioSettings(transform: (AudioSettings) -> AudioSettings) {
-        updatePref(Keys.AUDIO, { AudioSettings() }, transform)
+        updateHolder(holder(Keys.AUDIO), transform)
     }
-
 
     suspend fun updateToolbarSettings(transform: (ToolbarSettings) -> ToolbarSettings) {
-        updatePref(Keys.TOOLBAR, { ToolbarSettings() }, transform)
+        updateHolder(holder(Keys.TOOLBAR), transform)
     }
-
 
     suspend fun updateSecuritySettings(transform: (SecuritySettings) -> SecuritySettings) {
-        updatePref(Keys.SECURITY, { SecuritySettings() }, transform)
+        updateHolder(holder(Keys.SECURITY), transform)
     }
-
 
     suspend fun updateLibrarySettings(transform: (LibrarySettings) -> LibrarySettings) {
-        updatePref(Keys.LIBRARY, { LibrarySettings() }, transform)
+        updateHolder(holder(Keys.LIBRARY), transform)
     }
 
-
-    private suspend inline fun <reified T> updatePref(
-        key: Preferences.Key<String>,
-        crossinline defaultProvider: () -> T,
-        crossinline transform: (T) -> T
-    ) {
-        context.krazyDataStore.edit { prefs ->
-            val current = prefs[key]?.let { raw ->
-                runCatching { json.decodeFromString<T>(raw) }.getOrNull()
-            } ?: defaultProvider()
-            prefs[key] = json.encodeToString(transform(current))
-        }
+    private companion object {
+        const val PERSIST_DEBOUNCE_MS = 150L
     }
 }

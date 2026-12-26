@@ -1,80 +1,45 @@
 package krazy.books.reader.ui.reader.viewers
 
-import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
-import android.util.Log
-import android.webkit.WebView
-import androidx.webkit.WebViewAssetLoader
+import krazy.books.reader.KrazyApplication
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.comic.ComicArchiveReader
 import krazy.books.reader.engine.common.MemoryManager
 import krazy.books.reader.engine.fxl.FxlDocumentEngine
 import krazy.books.crengine.RenderedCrenginePage
 import krazy.books.reader.engine.reflowable.CrengineBookEngine
-import krazy.books.reader.engine.reflowable.ChapterMeasurement
-import krazy.books.reader.engine.reflowable.ChapterMeasurer
+import krazy.books.reader.engine.reflowable.CrengineReadingPosition
 import krazy.books.reader.engine.reflowable.MeasuredTocEntry
-import krazy.books.reader.engine.reflowable.ReflowThemeCss
 import krazy.books.reader.engine.reflowable.ReaderSurfaceResolver
 import krazy.books.reader.engine.reflowable.ReflowThemeSpec
-import krazy.books.reader.engine.reflowable.SpineChapter
-import krazy.books.reader.engine.reflowable.buildMeasuredTocFlow
+import krazy.books.reader.engine.reflowable.ReflowableChapterIndex
 import krazy.books.reader.engine.reflowable.effectiveThemeForRendering
 import krazy.books.reader.engine.reflowable.toReflowSpec
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ComicLayoutMode
-import krazy.books.reader.model.HyphenationMode
 import krazy.books.reader.model.Locator
 import krazy.books.reader.model.PageTurnAnimation
-import krazy.books.reader.model.RflDisplayMode
-import krazy.books.reader.model.RflFontFace
 import krazy.books.reader.model.RflSettings
-import krazy.books.reader.model.SettingValue
+import krazy.books.reader.model.RflWallpaperMode
 import krazy.books.reader.model.TocEntry
 import krazy.books.reader.model.ViewerCategory
 import krazy.books.reader.model.ViewerContract
 import krazy.books.reader.services.audio.AudioPlayerController
 import krazy.books.reader.services.audio.TtsTextSanitizer
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.resume
-import kotlin.math.roundToInt
-
-private data class ResolvedCfiTarget(
-    val chapterIndex: Int,
-    val progressFraction: Float,
-    val anchorId: String?
-)
 
 /**
- * Everything the WebView needs to show one chapter, published as ONE atomic value.
- * Previously the HTML and the locator were separate flows, so the WebView could load the new
- * HTML against the old chapter index and then load it a second time, losing the start position.
- * [version] increases on every load; the surface loads each version exactly once.
+ * Everything the CREngine surface needs to show one page, published as ONE atomic value.
+ * [version] increases on every load; the surface renders each version exactly once.
  */
 data class LoadedChapterPage(
     val pageIndex: Int = 0,
@@ -84,140 +49,6 @@ data class LoadedChapterPage(
     val progress: Float = 0f,
     val anchorId: String? = null
 )
-
-internal data class RflLayoutSnapshot(
-    val fontFace: SettingValue<RflFontFace>,
-    val fontSizeEm: SettingValue<Float>,
-    val lineHeightEm: SettingValue<Float>,
-    val paragraphSpacingEm: SettingValue<Float>,
-    val paragraphIndentEm: SettingValue<Float>,
-    val marginTopRem: SettingValue<Float>,
-    val marginBottomRem: SettingValue<Float>,
-    val marginLeftRem: SettingValue<Float>,
-    val marginRightRem: SettingValue<Float>,
-    val syncOppositeMargins: Boolean,
-    val hyphenation: Boolean,
-    val hyphenationMode: HyphenationMode,
-    val hyphenationLanguage: String,
-    val fontsFolderPath: String,
-    val customFontFamily: String,
-    val customFontPath: String,
-    val displayMode: RflDisplayMode,
-    val columns: Int,
-    val scrollPageBreaks: Boolean
-) {
-    companion object {
-        fun from(settings: RflSettings): RflLayoutSnapshot = RflLayoutSnapshot(
-            fontFace = settings.fontFace,
-            fontSizeEm = settings.fontSizeEm,
-            lineHeightEm = settings.lineHeightEm,
-            paragraphSpacingEm = settings.paragraphSpacingEm,
-            paragraphIndentEm = settings.paragraphIndentEm,
-            marginTopRem = settings.marginTopRem,
-            marginBottomRem = settings.marginBottomRem,
-            marginLeftRem = settings.marginLeftRem,
-            marginRightRem = settings.marginRightRem,
-            syncOppositeMargins = settings.syncOppositeMargins,
-            hyphenation = settings.hyphenation,
-            hyphenationMode = settings.hyphenationMode,
-            hyphenationLanguage = settings.hyphenationLanguage,
-            fontsFolderPath = settings.fontsFolderPath,
-            customFontFamily = settings.customFontFamily,
-            customFontPath = settings.customFontPath,
-            displayMode = settings.displayMode,
-            columns = settings.columns,
-            scrollPageBreaks = settings.scrollPageBreaks
-        )
-    }
-}
-
-internal fun RflSettings.layoutSnapshot(): RflLayoutSnapshot = RflLayoutSnapshot.from(this)
-
-private object ReflowableCfiHelper {
-    private fun sanitizeAssertion(raw: String): String =
-        raw.substringAfterLast('/').substringBefore('.').replace(Regex("[^A-Za-z0-9_.-]"), "_")
-
-    fun build(
-        chapters: List<SpineChapter>,
-        chapterIndex: Int,
-        subPageIndex: Int = 0,
-        subPageTotal: Int = 1,
-        progressFraction: Float = 0f,
-        anchorId: String? = null
-    ): String {
-        val ch = chapters.getOrNull(chapterIndex) ?: return ""
-        val spineStep = (chapterIndex + 1) * 2
-        val idPart = ch.assetPath.takeIf { it.isNotBlank() }
-            ?.let(::sanitizeAssertion)
-            ?.takeIf { it.isNotBlank() }
-            ?.let { "[$it]" }
-            .orEmpty()
-        val anchorPart = anchorId?.takeIf { it.isNotBlank() }?.let { "!/4/$it" }.orEmpty()
-        val safeTotal = subPageTotal.coerceAtLeast(1)
-        val safeSub = subPageIndex.coerceIn(0, safeTotal - 1)
-        val pct = (progressFraction.coerceIn(0f, 1f) * 10000f).toInt()
-        return "epubcfi(/6/$spineStep$idPart$anchorPart!/4/2[$safeSub/$safeTotal:@$pct]:0)"
-    }
-
-    fun resolve(chapters: List<SpineChapter>, cfi: String?): ResolvedCfiTarget? {
-        val raw = cfi?.trim().orEmpty()
-        if (raw.isEmpty() || chapters.isEmpty()) return null
-
-        if (raw.startsWith("chapter:", ignoreCase = true)) {
-            val payload = raw.substringAfter(':').trim()
-            val idx = payload.substringBefore('#').trim().toIntOrNull() ?: return null
-            val anchor = payload.substringAfter('#', "").trim().takeIf { it.isNotBlank() }
-            return ResolvedCfiTarget(idx.coerceIn(0, chapters.lastIndex), 0f, anchor)
-        }
-
-        val inner = raw.removePrefix("epubcfi(").removeSuffix(")").trim()
-        val spineMatch = Regex("""/6/(\d+)(?:\[([^\]]+)\])?""").find(inner)
-        var resolvedIndex: Int? = null
-
-        if (spineMatch != null) {
-            val assertion = spineMatch.groupValues.getOrNull(2)?.takeIf { it.isNotBlank() }
-            if (assertion != null) {
-                val byPath = chapters.indexOfFirst {
-                    sanitizeAssertion(it.assetPath).equals(assertion, ignoreCase = true)
-                }
-                if (byPath >= 0) resolvedIndex = byPath
-            }
-            if (resolvedIndex == null) {
-                val step = spineMatch.groupValues[1].toIntOrNull()
-                if (step != null && step >= 2) {
-                    resolvedIndex = ((step / 2) - 1).coerceIn(0, chapters.lastIndex)
-                }
-            }
-        }
-
-        val targetIndex = resolvedIndex ?: return null
-
-        val anchorMatch = Regex("""!/4/([A-Za-z0-9_.:-]+)""").find(inner)
-        val anchorId = anchorMatch?.groupValues?.getOrNull(1)?.takeIf {
-            !it.startsWith("2[") && it.toIntOrNull() == null
-        }
-
-        val subPageMatch = Regex("""\[(\d+)/(\d+):@(\d+)\]""").find(inner)
-        val progress = if (subPageMatch != null) {
-            val pct = subPageMatch.groupValues[3].toIntOrNull()
-            if (pct != null) {
-                (pct / 10000f).coerceIn(0f, 1f)
-            } else {
-                val cur = subPageMatch.groupValues[1].toIntOrNull() ?: 0
-                val tot = (subPageMatch.groupValues[2].toIntOrNull() ?: 1).coerceAtLeast(1)
-                if (tot <= 1) 0f else (cur.toFloat() / tot.toFloat()).coerceIn(0f, 1f)
-            }
-        } else {
-            0f
-        }
-
-        return ResolvedCfiTarget(
-            chapterIndex = targetIndex,
-            progressFraction = progress,
-            anchorId = anchorId
-        )
-    }
-}
 
 sealed class ActiveViewerHost(
     val category: ViewerCategory,
@@ -385,13 +216,13 @@ class ReflowableViewerHost(
 
     var engine: CrengineBookEngine? = null
         private set
-    val chapterMeasurer = ChapterMeasurer()
+    val chapterIndex = ReflowableChapterIndex()
     val memory = MemoryManager()
 
-    private val hostScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val stateLock = Any()
     private val turnMutex = Mutex()
     private var pageVersion: Int = 0
+    private var pendingLocator: Locator? = null
 
     @Volatile
     var lastSelectedText: String = ""
@@ -405,64 +236,30 @@ class ReflowableViewerHost(
     private val _chapterPage = MutableStateFlow(LoadedChapterPage())
     val chapterPage: StateFlow<LoadedChapterPage> = _chapterPage.asStateFlow()
 
-    private val _chapterReady = MutableStateFlow(false)
-    val chapterReady: StateFlow<Boolean> = _chapterReady.asStateFlow()
-
-    val measuredTocFlow: StateFlow<List<MeasuredTocEntry>> =
-        combine(_toc, _chapterPage) { toc, page ->
-            val total = page.totalPages.coerceAtLeast(1)
-            toc.mapIndexed { idx, entry ->
-                val start = entry.locator.pageIndex.coerceIn(0, total - 1)
-                val nextStart = toc.getOrNull(idx + 1)?.locator?.pageIndex
-                    ?.coerceIn(start, total) ?: total
-                MeasuredTocEntry(
-                    entry = entry,
-                    chapterIndex = idx,
-                    startPage = start + 1,
-                    pages = (nextStart - start).coerceAtLeast(1),
-                    wordCount = entry.wordCount
-                )
-            }
-        }.stateIn(
-            hostScope,
-            SharingStarted.Eagerly,
-            emptyList()
-        )
+    val measuredTocFlow: StateFlow<List<MeasuredTocEntry>> = chapterIndex.measuredTocFlow
 
     override suspend fun open(uri: Uri, locator: Locator?) {
-        val eng = CrengineBookEngine(context, uri, format)
+        chapterIndex.beginLayout()
+        val eng = CrengineBookEngine.acquire(context, uri, format)
         val (meta, tocList) = eng.open()
         engine = eng
         memory.registerResource(eng) { it.close() }
         memory.registerTrimmable(eng)
+        // Register CREngine native handle for explicit eviction on close/switch
+        memory.registerNativeDocument(eng.nativeHandle, uri.toString(), format.name)
+        pendingLocator = locator
         _metadata.value = meta
         _toc.value = tocList
-        val targetPage = resolveInitialPage(eng, tocList, locator)
-        eng.goToPage(targetPage)
-        publishPage(eng.currentPage, eng.pageCount, startAtEnd = false, progress = fractionForPage(eng.currentPage, eng.pageCount))
-    }
-
-    private fun resolveInitialPage(
-        eng: CrengineBookEngine,
-        toc: List<TocEntry>,
-        locator: Locator?
-    ): Int {
-        val total = eng.pageCount.coerceAtLeast(1)
-        if (locator == null) return 0
-        val cfiPage = locator.cfi.takeIf { it.startsWith("page:") }
-            ?.removePrefix("page:")?.toIntOrNull()
-        if (cfiPage != null) return cfiPage.coerceIn(0, total - 1)
-        if (locator.pageIndex in 1 until total) return locator.pageIndex
-        if (locator.chapterIndex > 0) {
-            val tocPage = toc.getOrNull(locator.chapterIndex)?.locator?.pageIndex
-            if (tocPage != null) return tocPage.coerceIn(0, total - 1)
+        val initialPage = (locator?.pageIndex ?: 0).coerceAtLeast(0)
+        synchronized(stateLock) {
+            currentSubPageIndex = initialPage
+            currentSubPageTotal = 1
+            _chapterPage.value = LoadedChapterPage(
+                pageIndex = initialPage,
+                totalPages = 1,
+                version = pageVersion
+            )
         }
-        val ratio = when {
-            locator.progressFraction > 0f -> locator.progressFraction
-            locator.scrollOffsetRatio > 0f -> locator.scrollOffsetRatio
-            else -> 0f
-        }
-        return (ratio.coerceIn(0f, 1f) * (total - 1)).roundToInt().coerceIn(0, total - 1)
     }
 
     suspend fun currentThemeSpec(): ReflowThemeSpec {
@@ -474,6 +271,7 @@ class ReflowableViewerHost(
 
     override fun applySettings() {
         super.applySettings()
+        chapterIndex.beginLayout()
         synchronized(stateLock) {
             pageVersion += 1
             _chapterPage.value = _chapterPage.value.copy(version = pageVersion)
@@ -484,17 +282,6 @@ class ReflowableViewerHost(
         applySettings()
     }
 
-    fun markChapterReady(version: Int): Boolean {
-        synchronized(stateLock) {
-            if (version != pageVersion) return false
-            _chapterReady.value = true
-            return true
-        }
-    }
-
-    private fun fractionForPage(page: Int, total: Int): Float =
-        if (total <= 1) 0f else page.toFloat() / (total - 1).toFloat()
-
     private fun titleForPage(page: Int, toc: List<TocEntry>, fallback: String): String {
         var title = fallback
         for (entry in toc) {
@@ -503,32 +290,27 @@ class ReflowableViewerHost(
         return title
     }
 
-    private fun publishPage(
-        page: Int,
-        totalPages: Int,
-        startAtEnd: Boolean = false,
-        progress: Float? = null
-    ) {
+    private fun publishPage(page: Int, totalPages: Int) {
         val safeTotal = totalPages.coerceAtLeast(1)
         val safePage = page.coerceIn(0, safeTotal - 1)
         val toc = _toc.value
-        val tocIndex = toc.indexOfLast { it.locator.pageIndex <= safePage }.coerceAtLeast(0)
+        val tocIndex = if (toc.isEmpty()) 0 else {
+            toc.indexOfLast { it.locator.pageIndex <= safePage }.coerceAtLeast(0)
+        }
         val title = titleForPage(safePage, toc, _metadata.value.title)
-        val ratio = progress ?: fractionForPage(safePage, safeTotal)
+        val ratio = CrengineReadingPosition.fractionForPage(safePage, safeTotal)
         synchronized(stateLock) {
             pageVersion += 1
             currentSubPageIndex = safePage
             currentSubPageTotal = safeTotal
-            _chapterReady.value = true
             _chapterPage.value = LoadedChapterPage(
                 pageIndex = safePage,
                 totalPages = safeTotal,
                 version = pageVersion,
-                startAtEnd = startAtEnd,
                 progress = ratio
             )
             _locator.value = Locator(
-                progressFraction = ratio.coerceIn(0f, 1f),
+                progressFraction = ratio,
                 chapterIndex = tocIndex,
                 pageIndex = safePage,
                 entryIndex = tocIndex,
@@ -536,61 +318,11 @@ class ReflowableViewerHost(
                 scrollOffsetRatio = if (safeTotal <= 1) 0f else safePage.toFloat() / safeTotal.toFloat(),
                 chapterTitle = title
             )
-            val meta = _metadata.value
-            if (meta.totalPages != safeTotal) {
-                _metadata.value = meta.copy(totalPages = safeTotal)
-            }
-        }
-        syncChapterMeasurements(toc, safeTotal)
-    }
-
-    private fun syncChapterMeasurements(toc: List<TocEntry>, totalPages: Int) {
-        if (toc.isEmpty()) {
-            chapterMeasurer.reportExternalMeasurements(emptyList(), totalPages)
-            return
-        }
-        val safeTotal = totalPages.coerceAtLeast(1)
-        val list = toc.mapIndexed { idx, entry ->
-            val start = entry.locator.pageIndex.coerceIn(0, safeTotal - 1)
-            val nextStart = toc.getOrNull(idx + 1)?.locator?.pageIndex
-                ?.coerceIn(start, safeTotal) ?: safeTotal
-            ChapterMeasurement(
-                chapterIndex = idx,
-                title = entry.title,
-                estimatedPages = (nextStart - start).coerceAtLeast(1),
-                wordCount = entry.wordCount,
-                isLiveMeasured = true
-            )
-        }
-        chapterMeasurer.reportExternalMeasurements(list, safeTotal)
-    }
-
-    fun updateSubPageState(pageIdx: Int, totalPages: Int, version: Int = 0) {
-        val safeTotal = totalPages.coerceAtLeast(1)
-        val safePage = pageIdx.coerceIn(0, safeTotal - 1)
-        val toc = _toc.value
-        synchronized(stateLock) {
-            if (version > 0 && version != pageVersion) return
-            if (safePage == currentSubPageIndex && safeTotal == currentSubPageTotal) return
-            currentSubPageIndex = safePage
-            currentSubPageTotal = safeTotal
-            val current = _chapterPage.value
-            _chapterPage.value = current.copy(pageIndex = safePage, totalPages = safeTotal)
-            val tocIndex = toc.indexOfLast { it.locator.pageIndex <= safePage }.coerceAtLeast(0)
-            _locator.value = _locator.value.copy(
-                pageIndex = safePage,
-                chapterIndex = tocIndex,
-                entryIndex = tocIndex,
-                progressFraction = fractionForPage(safePage, safeTotal),
-                scrollOffsetRatio = if (safeTotal <= 1) 0f else safePage.toFloat() / safeTotal.toFloat(),
-                cfi = "page:$safePage",
-                chapterTitle = titleForPage(safePage, toc, _metadata.value.title)
-            )
             if (_metadata.value.totalPages != safeTotal) {
                 _metadata.value = _metadata.value.copy(totalPages = safeTotal)
             }
         }
-        syncChapterMeasurements(toc, safeTotal)
+        chapterIndex.updateFromToc(toc, safeTotal)
     }
 
     private fun needsTurnSnapshot(): Boolean =
@@ -602,6 +334,10 @@ class ReflowableViewerHost(
             clearCurlSnapshot()
             return@withLock false
         }
+        // Override TTS position on manual page turn so narration resumes from the navigated page
+        KrazyApplication.instance?.let {
+            AudioPlayerController.onManualPageNavigated?.invoke()
+        }
         val current = _chapterPage.value.pageIndex
         val total = eng.pageCount.coerceAtLeast(1)
         if (current + 1 >= total) {
@@ -610,7 +346,11 @@ class ReflowableViewerHost(
         }
         primeTurnDirection(1)
         if (needsTurnSnapshot()) captureTurnSnapshot() else clearCurlSnapshot()
-        eng.goToPage(current + 1)
+        val moved = withContext(Dispatchers.IO) { eng.goToPage(current + 1) }
+        if (!moved) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
         publishPage(eng.currentPage, eng.pageCount)
         advanceTurn(1)
         true
@@ -622,6 +362,9 @@ class ReflowableViewerHost(
             clearCurlSnapshot()
             return@withLock false
         }
+        KrazyApplication.instance?.let {
+            AudioPlayerController.onManualPageNavigated?.invoke()
+        }
         val current = _chapterPage.value.pageIndex
         if (current <= 0) {
             clearCurlSnapshot()
@@ -629,7 +372,11 @@ class ReflowableViewerHost(
         }
         primeTurnDirection(-1)
         if (needsTurnSnapshot()) captureTurnSnapshot() else clearCurlSnapshot()
-        eng.goToPage(current - 1)
+        val moved = withContext(Dispatchers.IO) { eng.goToPage(current - 1) }
+        if (!moved) {
+            clearCurlSnapshot()
+            return@withLock false
+        }
         publishPage(eng.currentPage, eng.pageCount)
         advanceTurn(-1)
         true
@@ -638,21 +385,18 @@ class ReflowableViewerHost(
     override suspend fun goTo(locator: Locator) = turnMutex.withLock {
         clearCurlSnapshot()
         val eng = engine ?: return@withLock
+        KrazyApplication.instance?.let {
+            AudioPlayerController.onManualPageNavigated?.invoke()
+        }
+        if (pendingLocator != null && eng.pageCount <= 1) {
+            pendingLocator = locator
+            return@withLock
+        }
         val total = eng.pageCount.coerceAtLeast(1)
-        val toc = _toc.value
-        val cfiPage = locator.cfi.takeIf { it.startsWith("page:") }
-            ?.removePrefix("page:")?.toIntOrNull()
-        val page = when {
-            cfiPage != null -> cfiPage
-            locator.pageIndex in 0 until total && (locator.pageIndex > 0 || locator.chapterIndex == 0) -> locator.pageIndex
-            locator.chapterIndex in toc.indices -> toc[locator.chapterIndex].locator.pageIndex
-            locator.progressFraction > 0f -> (locator.progressFraction.coerceIn(0f, 1f) * (total - 1)).roundToInt()
-            else -> 0
-        }.coerceIn(0, total - 1)
+        val page = CrengineReadingPosition.pageForLocator(locator, total, eng.tocEntries)
         advanceTurn(0)
-        eng.goToPage(page)
+        withContext(Dispatchers.IO) { eng.goToPage(page) }
         publishPage(eng.currentPage, eng.pageCount)
-        Unit
     }
 
     suspend fun loadChapter(
@@ -661,36 +405,69 @@ class ReflowableViewerHost(
         startAtEnd: Boolean = false,
         anchorId: String? = null
     ) {
-        val page = engine?.tocPageForChapter(index) ?: 0
+        val eng = engine ?: return
+        val page = eng.tocPageForChapter(index)
         goTo(Locator(pageIndex = page, chapterIndex = index, cfi = "page:$page"))
     }
 
-    suspend fun renderPageBitmap(width: Int, height: Int): RenderedCrenginePage? {
-        val eng = engine ?: return null
-        if (width <= 0 || height <= 0) return null
+    suspend fun renderPageBitmap(width: Int, height: Int): RenderedCrenginePage? = turnMutex.withLock {
+        val eng = engine ?: return@withLock null
+        if (width <= 0 || height <= 0) return@withLock null
         val settings = settingsRepo.rflSettings.value
         val theme = currentThemeSpec()
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
-        val targetPage = _chapterPage.value.pageIndex
-        return kotlinx.coroutines.withContext(Dispatchers.IO) {
-            eng.renderPage(targetPage, width, height, settings, theme, density)
+        val pageBg = settingsRepo.readerPageBackground.value
+        val bgImagePath = when {
+            pageBg.wallpaperMode == RflWallpaperMode.DIRECT && pageBg.wallpaperCustomUri.isNotBlank() ->
+                pageBg.wallpaperCustomUri.removePrefix("file://")
+            else -> null
         }
+        val requestedPage = _chapterPage.value.pageIndex
+        val rendered = withContext(Dispatchers.IO) {
+            val total = eng.prepareLayout(width, height, settings, theme, density, bgImagePath)
+            val pending = pendingLocator
+            val target = if (pending != null) {
+                pendingLocator = null
+                CrengineReadingPosition.pageForLocator(pending, total, eng.tocEntries)
+            } else {
+                requestedPage.coerceIn(0, (total - 1).coerceAtLeast(0))
+            }
+            if (eng.currentPage != target) eng.goToPage(target)
+            eng.renderPage(requestedPage, width, height, settings, theme, density)
+        } ?: return@withLock null
+        val updatedToc = eng.tocEntries
+        if (updatedToc != _toc.value) _toc.value = updatedToc
+        val meta = eng.metadata
+        if (meta.totalChapters != _metadata.value.totalChapters ||
+            meta.totalPages != _metadata.value.totalPages
+        ) {
+            _metadata.value = _metadata.value.copy(
+                totalChapters = meta.totalChapters,
+                totalPages = meta.totalPages
+            )
+        }
+        publishPage(rendered.pageIndex, rendered.totalPages)
+        rendered
     }
 
     suspend fun followLink(href: String): Boolean = turnMutex.withLock {
         val eng = engine ?: return@withLock false
-        val ok = eng.followLink(href)
+        val ok = withContext(Dispatchers.IO) { eng.followLink(href) }
         if (ok) {
-            val total = eng.pageCount.coerceAtLeast(1)
-            publishPage(eng.currentPage, total)
+            publishPage(eng.currentPage, eng.pageCount)
+            advanceTurn(0)
         }
         ok
+    }
+
+    suspend fun linkAt(x: Int, y: Int): String = withContext(Dispatchers.IO) {
+        engine?.linkAt(x, y).orEmpty()
     }
 
     override suspend fun selectedText(): String? = lastSelectedText.takeIf { it.isNotBlank() }
 
     suspend fun extractVisibleTtsText(includeCode: Boolean = false): String {
-        val raw = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val raw = withContext(Dispatchers.IO) {
             engine?.currentPageText().orEmpty()
         }
         return TtsTextSanitizer.extractVisibleProse(raw)
@@ -698,14 +475,17 @@ class ReflowableViewerHost(
 
     override fun trimMemory(level: Int) {
         clearCurlSnapshot()
-        chapterMeasurer.pauseFor(1500)
+        chapterIndex.beginLayout()
         memory.trimMemory(level)
     }
 
     override fun release() {
-        hostScope.cancel()
         clearCurlSnapshot()
-        chapterMeasurer.release()
+        chapterIndex.release()
+        // Explicitly evict CREngine native document before destroying the manager
+        engine?.let { eng ->
+            memory.evictNativeDocument(eng.nativeHandle)
+        }
         memory.destroy()
         engine = null
     }

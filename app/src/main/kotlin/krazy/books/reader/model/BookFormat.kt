@@ -25,7 +25,7 @@ enum class BookFormat(
     CBT(listOf("cbt"), listOf("application/x-cbt"), ViewerCategory.COMIC, "CBT"),
     CB7(listOf("cb7"), listOf("application/x-cb7", "application/x-7z-compressed"), ViewerCategory.COMIC, "CB7"),
 
-    // Reflowable formats (ReflowableViewer)
+    // Reflowable formats (ReflowableViewer -> CREngine)
     EPUB(listOf("epub"), listOf("application/epub+zip"), ViewerCategory.REFLOWABLE, "EPUB"),
     FB2(listOf("fb2"), listOf("application/x-fictionbook+xml"), ViewerCategory.REFLOWABLE, "FB2"),
     MOBI(listOf("mobi", "azw", "azw3", "prc"), listOf("application/x-mobipocket-ebook"), ViewerCategory.REFLOWABLE, "MOBI"),
@@ -41,7 +41,7 @@ enum class BookFormat(
     FODT(listOf("fodt"), listOf("application/vnd.oasis.opendocument.text-flat-xml"), ViewerCategory.REFLOWABLE, "FODT"),
     CHM(listOf("chm"), listOf("application/vnd.ms-htmlhelp", "application/x-chm"), ViewerCategory.REFLOWABLE, "CHM"),
 
-    // Fixed-layout formats (FxlViewer)
+    // Fixed-layout formats (FxlViewer) — CREngine-ng 0.9.15 does not natively support PDF/XPS/SVG/DJVU
     PDF(listOf("pdf"), listOf("application/pdf"), ViewerCategory.FXL, "PDF"),
     SVG(listOf("svg"), listOf("image/svg+xml"), ViewerCategory.FXL, "SVG"),
     XPS(listOf("xps", "oxps"), listOf("application/vnd.ms-xpsdocument", "application/oxps"), ViewerCategory.FXL, "XPS"),

@@ -226,6 +226,9 @@ fun ComicViewerSurface(
     val totalPages = host.reader?.pageCount ?: 1
     var scale by remember(comicSettings.zoomLock) { mutableFloatStateOf(1f) }
     var offset by remember(comicSettings.zoomLock) { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember(comicSettings.zoomLock) {
+        mutableStateOf(androidx.compose.ui.unit.IntSize.Zero)
+    }
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { toolbarSettings.swipeThresholdDp.coerceIn(24f, 160f).dp.toPx() }
     val tapFrac = toolbarSettings.tapZoneWidthFraction.coerceIn(0.15f, 0.40f)
@@ -248,8 +251,18 @@ fun ComicViewerSurface(
 
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         if (!comicSettings.zoomLock) {
-            scale = (scale * zoomChange).coerceIn(1f, 4f)
-            offset = if (scale > 1.05f) offset + panChange else Offset.Zero
+            val newScale = (scale * zoomChange).coerceIn(1f, 4f)
+            scale = newScale
+            offset = if (newScale > 1.05f) {
+                val maxPanX = viewportSize.width * (newScale - 1f) / 2f
+                val maxPanY = viewportSize.height * (newScale - 1f) / 2f
+                Offset(
+                    x = (offset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                    y = (offset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                )
+            } else {
+                Offset.Zero
+            }
         }
     }
 
@@ -265,12 +278,14 @@ fun ComicViewerSurface(
         modifier = Modifier
             .fillMaxSize()
             .background(if (comicSettings.tintWithTheme) themeSurface else Color.Black)
-            .pointerInput(tapToTurnPages, tapFrac, comicSettings.zoomLock, comicSettings.direction) {
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(tapToTurnPages, tapFrac, comicSettings.zoomLock, comicSettings.direction, scale) {
                 detectTapGestures { tap ->
                     val xRatio = tap.x / size.width
+                    val canTurnByTap = tapToTurnPages && scale <= 1.05f
                     when {
-                        tapToTurnPages && xRatio < tapFrac -> onTapLeft()
-                        tapToTurnPages && xRatio > (1f - tapFrac) -> onTapRight()
+                        canTurnByTap && xRatio < tapFrac -> onTapLeft()
+                        canTurnByTap && xRatio > (1f - tapFrac) -> onTapRight()
                         else -> onTapCenter()
                     }
                 }
@@ -339,6 +354,9 @@ fun ComicViewerSurface(
             }
         }
 
+        var leftBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
+        var rightBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
+
         if (comicSettings.layoutMode == ComicLayoutMode.SCROLL) {
             if (comicSettings.direction == PageDirection.VERTICAL) {
                 LazyColumn(
@@ -360,9 +378,6 @@ fun ComicViewerSurface(
                 }
             }
         } else {
-            var leftBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
-            var rightBmp by remember(host) { mutableStateOf<Bitmap?>(null) }
-
             val surfaceBg = (if (comicSettings.tintWithTheme) themeSurface else Color.Black).toArgb()
             val snapW = constraints.maxWidth
             val snapH = constraints.maxHeight
@@ -457,7 +472,8 @@ fun ComicViewerSurface(
         val activeCurl = curlBitmap
         if (effectiveAnim == PageTurnAnimation.CURL) {
             PageTurnWrinkleGLView(
-                bitmap = activeCurl?.takeIf { !it.isRecycled },
+                currentBitmap = leftBmp?.takeIf { !it.isRecycled },
+                nextBitmap = rightBmp?.takeIf { !it.isRecycled },
                 turnDirection = host.lastTurnDirection,
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,
@@ -518,15 +534,6 @@ private data class FxlPageLoadKey(
     val targetWidth: Int
 )
 
-/** Per-surface bookkeeping for which LoadedChapterPage version the WebView is showing. */
-private class ChapterLoadState {
-    @Volatile
-    var page: LoadedChapterPage? = null
-
-    @Volatile
-    var appliedVersion: Int = -1
-}
-
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun ReflowableViewerSurface(
@@ -549,6 +556,7 @@ fun ReflowableViewerSurface(
     val chapterPage by host.chapterPage.collectAsState()
     val meta by host.metadataFlow.collectAsState()
     val turnEpoch by host.turnEpoch.collectAsState()
+    val settingsTick by host.settingsTick.collectAsState()
     val curlBitmap by host.curlSnapshot.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -587,8 +595,9 @@ fun ReflowableViewerSurface(
     }
 
     LaunchedEffect(
-        chapterPage.version,
-        chapterPage.pageIndex,
+        host,
+        turnEpoch,
+        settingsTick,
         rflSettings,
         readerTheme,
         pageBackground,
@@ -598,10 +607,7 @@ fun ReflowableViewerSurface(
         if (size.width <= 0 || size.height <= 0) return@LaunchedEffect
         val rendered = host.renderPageBitmap(size.width, size.height) ?: return@LaunchedEffect
         pageBitmap = rendered.bitmap
-        host.updateSubPageState(rendered.pageIndex, rendered.totalPages, chapterPage.version)
-        if (host.markChapterReady(chapterPage.version)) {
-            contentReadyVersion = chapterPage.version
-        }
+        contentReadyVersion = host.chapterPage.value.version
     }
 
     DisposableEffect(host, primaryBg, wallpaperBmp, pageBitmap, pageBackground.wallpaperMode) {
@@ -682,24 +688,41 @@ fun ReflowableViewerSurface(
                     if (w <= 0f || h <= 0f) return@detectTapGestures
                     val px = offset.x.roundToInt().coerceIn(0, (w.roundToInt() - 1).coerceAtLeast(0))
                     val py = offset.y.roundToInt().coerceIn(0, (h.roundToInt() - 1).coerceAtLeast(0))
-                    val href = host.engine?.linkAt(px, py).orEmpty()
-                    if (href.isNotBlank()) {
-                        if (href.startsWith("http://") || href.startsWith("https://")) {
-                            latestExternalLink.value.invoke(href)
-                        } else {
-                            scope.launch { host.followLink(href) }
-                        }
-                        return@detectTapGestures
-                    }
-                    if (!latestTapTurn.value) {
-                        latestOnCenter.value.invoke()
-                        return@detectTapGestures
-                    }
                     val fx = offset.x / w
-                    when {
-                        fx < tapFrac -> latestOnLeft.value.invoke()
-                        fx > 1f - tapFrac -> latestOnRight.value.invoke()
-                        else -> latestOnCenter.value.invoke()
+                    scope.launch {
+                        // Fast path: when tap-to-turn is enabled and the tap lands in a clear
+                        // left/right edge zone, turn the page immediately without waiting for the
+                        // native link lookup. Links still take priority for center/non-edge taps.
+                        val isEdgeTap = latestTapTurn.value && (fx < tapFrac || fx > 1f - tapFrac)
+                        if (!latestTapTurn.value || isEdgeTap) {
+                            if (isEdgeTap) {
+                                when {
+                                    fx < tapFrac -> latestOnLeft.value.invoke()
+                                    else -> latestOnRight.value.invoke()
+                                }
+                                return@launch
+                            }
+                            latestOnCenter.value.invoke()
+                            return@launch
+                        }
+                        val href = host.linkAt(px, py)
+                        if (href.isNotBlank()) {
+                            if (href.startsWith("http://") || href.startsWith("https://")) {
+                                latestExternalLink.value.invoke(href)
+                            } else {
+                                host.followLink(href)
+                            }
+                            return@launch
+                        }
+                        if (!latestTapTurn.value) {
+                            latestOnCenter.value.invoke()
+                            return@launch
+                        }
+                        when {
+                            fx < tapFrac -> latestOnLeft.value.invoke()
+                            fx > 1f - tapFrac -> latestOnRight.value.invoke()
+                            else -> latestOnCenter.value.invoke()
+                        }
                     }
                 }
             }
@@ -799,7 +822,8 @@ fun ReflowableViewerSurface(
         val activeCurl = curlBitmap
         if (effectiveAnim == PageTurnAnimation.CURL) {
             PageTurnWrinkleGLView(
-                bitmap = activeCurl?.takeIf { !it.isRecycled },
+                currentBitmap = activeCurl?.takeIf { !it.isRecycled },
+                nextBitmap = pageBitmap?.takeIf { !it.isRecycled },
                 turnDirection = host.lastTurnDirection,
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,
@@ -882,10 +906,23 @@ fun FxlViewerSurface(
 
     var scale by remember(zoomLock) { mutableFloatStateOf(1f) }
     var offset by remember(zoomLock) { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember(zoomLock) {
+        mutableStateOf(androidx.compose.ui.unit.IntSize.Zero)
+    }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         if (!zoomLock) {
-            scale = (scale * zoomChange).coerceIn(1f, 4f)
-            offset = if (scale > 1.05f) offset + panChange else Offset.Zero
+            val newScale = (scale * zoomChange).coerceIn(1f, 4f)
+            scale = newScale
+            offset = if (newScale > 1.05f) {
+                val maxPanX = viewportSize.width * (newScale - 1f) / 2f
+                val maxPanY = viewportSize.height * (newScale - 1f) / 2f
+                Offset(
+                    x = (offset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                    y = (offset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                )
+            } else {
+                Offset.Zero
+            }
         }
     }
 
@@ -906,12 +943,14 @@ fun FxlViewerSurface(
         modifier = Modifier
             .fillMaxSize()
             .background(surfaceBg)
-            .pointerInput(tapToTurnPages, tapFrac, zoomLock) {
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(tapToTurnPages, tapFrac, zoomLock, scale) {
                 detectTapGestures { tap ->
                     val xRatio = tap.x / size.width
+                    val canTurnByTap = tapToTurnPages && scale <= 1.05f
                     when {
-                        tapToTurnPages && xRatio < tapFrac -> onTapLeft()
-                        tapToTurnPages && xRatio > (1f - tapFrac) -> onTapRight()
+                        canTurnByTap && xRatio < tapFrac -> onTapLeft()
+                        canTurnByTap && xRatio > (1f - tapFrac) -> onTapRight()
                         else -> onTapCenter()
                     }
                 }
@@ -1081,7 +1120,8 @@ fun FxlViewerSurface(
         val activeCurl = curlBitmap
         if (effectiveAnim == PageTurnAnimation.CURL) {
             PageTurnWrinkleGLView(
-                bitmap = activeCurl?.takeIf { !it.isRecycled },
+                currentBitmap = leftBmp?.takeIf { !it.isRecycled },
+                nextBitmap = rightBmp?.takeIf { !it.isRecycled },
                 turnDirection = host.lastTurnDirection,
                 enableWrinkleMesh = animationSettings.enableWrinkleMesh,
                 meshPoints = animationSettings.meshPoints,

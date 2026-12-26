@@ -183,6 +183,11 @@ class LibraryActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        CrashReporter.setProcessStateSummary(this, "library", null, "browsing")
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

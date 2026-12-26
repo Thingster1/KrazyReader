@@ -2,6 +2,7 @@ package krazy.books.reader.services.crash
 
 import android.content.Context
 import android.os.Environment
+import android.util.Log
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -14,6 +15,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -27,6 +29,7 @@ class CrashReporterTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        CrashReporter.install(context)
         CrashReporter.markHandled(context)
         clearCrashDirectories()
     }
@@ -99,6 +102,130 @@ class CrashReporterTest {
     }
 
     @Test
+    fun `exit logging records error logcat for normal and crashing exits`() {
+        ShadowLog.clear()
+
+        CrashReporter.logExit(context, "normal exit")
+        CrashReporter.logExit(
+            context,
+            "uncaught exception",
+            IllegalStateException("boom")
+        )
+
+        val logs = ShadowLog.getLogsForTag(CrashReporter.LOGCAT_TAG)
+        assertEquals(2, logs.size)
+        assertTrue(logs.all { it.type == Log.ERROR })
+        assertTrue(logs.any { it.msg.contains("normal exit") && it.throwable == null })
+        assertTrue(
+            logs.any {
+                it.msg.contains("uncaught exception") &&
+                    it.throwable is IllegalStateException
+            }
+        )
+    }
+
+    @Test
+    fun `reader crengine and crash artifacts stay in public crashes directory`() {
+        CrashReporter.logReader(
+            CrashLogLevel.INFO,
+            "ReaderActivity",
+            "reader marker"
+        )
+        CrashReporter.logCrengine(
+            CrashLogLevel.WARN,
+            "CrengineDocument",
+            "crengine marker",
+            IllegalStateException("engine warning")
+        )
+        CrashReporter.logExit(context, "exit marker")
+        val crashFile = CrashReporter.recordCrash(
+            context = context,
+            threadName = "main",
+            throwable = IllegalStateException("crash marker"),
+            timestampMs = fixedTime("2026-12-19 14:30:05")
+        )
+
+        val publicDir = File(
+            Environment.getExternalStorageDirectory(),
+            "Krazy Reader/.crashes"
+        )
+        val readerLog = File(publicDir, CrashReporter.READER_LOG_FILE_NAME)
+        val crengineLog = File(publicDir, CrashReporter.CRENGINE_LOG_FILE_NAME)
+        assertTrue(readerLog.isFile)
+        assertTrue(crengineLog.isFile)
+        assertNotNull(crashFile)
+        assertTrue(crashFile!!.isFile)
+
+        val readerLogText = readerLog.readText()
+        assertTrue(readerLogText.contains("reader marker"))
+        assertTrue(readerLogText.contains("exit marker"))
+        val crengineLogText = crengineLog.readText()
+        assertTrue(crengineLogText.contains("crengine marker"))
+        assertTrue(crengineLogText.contains("engine warning"))
+
+        val privateDirs = listOfNotNull(
+            File(context.filesDir, ".crashes"),
+            context.getExternalFilesDir(null)?.let { File(it, ".crashes") }
+        )
+        for (privateDir in privateDirs) {
+            assertFalse(File(privateDir, CrashReporter.READER_LOG_FILE_NAME).exists())
+            assertFalse(File(privateDir, CrashReporter.CRENGINE_LOG_FILE_NAME).exists())
+            assertFalse(File(privateDir, CrashReporter.CRENGINE_JNI_LOG_FILE_NAME).exists())
+            assertFalse(
+                File(
+                    privateDir,
+                    CrashReporter.crashLogFileName(fixedTime("2026-12-19 14:30:05"))
+                ).exists()
+            )
+        }
+    }
+
+    @Test
+    fun `create crash log builds an in memory fallback report`() {
+        val log = CrashReporter.createCrashLog(
+            context = context,
+            threadName = "ReaderActivity: Failed to open document",
+            throwable = IllegalStateException("cannot open"),
+            timestampMs = fixedTime("2026-12-19 14:30:05")
+        )
+
+        assertEquals("crash-2026-12-19-14-30-05.txt", log.fileName)
+        assertTrue(log.markdown.contains("Krazy Reader Crash Report"))
+        assertTrue(log.markdown.contains("ReaderActivity: Failed to open document"))
+        assertTrue(log.markdown.contains("java.lang.IllegalStateException: cannot open"))
+    }
+
+    @Test
+    fun `process state summary includes screen format and stage under size limit`() {
+        val summary = CrashReporter.buildProcessStateSummary(
+            screen = "reader",
+            bookFormat = "EPUB",
+            openStage = "opening"
+        ).toString(Charsets.UTF_8)
+
+        assertTrue(summary.contains("screen=reader"))
+        assertTrue(summary.contains("format=EPUB"))
+        assertTrue(summary.contains("stage=opening"))
+        assertTrue(summary.toByteArray(Charsets.UTF_8).size < 128)
+    }
+
+    @Test
+    fun `process state summary truncates oversized values safely`() {
+        val summary = CrashReporter.buildProcessStateSummary(
+            screen = "screen ".repeat(30),
+            bookFormat = "format/".repeat(30),
+            openStage = "stage\n".repeat(30)
+        )
+
+        assertTrue(summary.size < 128)
+        val decoded = summary.toString(Charsets.UTF_8)
+        assertTrue(decoded.startsWith("screen="))
+        assertTrue(decoded.contains("|format="))
+        assertTrue(decoded.contains("|stage="))
+        assertFalse(decoded.contains("\n"))
+    }
+
+    @Test
     fun `pending report returns at most fifty most recent crash logs`() {
         val base = fixedTime("2030-01-01 00:00:00")
         val first = CrashReporter.recordCrash(
@@ -142,7 +269,11 @@ class CrashReporterTest {
         dirs.forEach { dir ->
             runCatching {
                 dir.listFiles()
-                    ?.filter { it.name.startsWith(CrashReporter.CRASH_FILE_PREFIX) }
+                    ?.filter { it.isFile && (it.name.startsWith(CrashReporter.CRASH_FILE_PREFIX) ||
+                        it.name.startsWith(CrashReporter.PROCESS_EXIT_REPORT_PREFIX) ||
+                        it.name == CrashReporter.READER_LOG_FILE_NAME ||
+                        it.name == CrashReporter.CRENGINE_LOG_FILE_NAME ||
+                        it.name == CrashReporter.CRENGINE_JNI_LOG_FILE_NAME) }
                     ?.forEach { it.delete() }
             }
         }

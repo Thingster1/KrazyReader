@@ -476,8 +476,8 @@ void LVDocView::updatePageMargins() {
     rc.top = m_props->getIntDef(PROP_PAGE_MARGIN_TOP, rc.top);
     rc.right = m_props->getIntDef(PROP_PAGE_MARGIN_RIGHT, rc.right);
     rc.bottom = m_props->getIntDef(PROP_PAGE_MARGIN_BOTTOM, rc.bottom);
-    int maxhmargin = m_dx / 5;
-    int maxvmargin = m_dy / 5;
+    int maxhmargin = m_dx / 2;
+    int maxvmargin = m_dy / 2;
     if (rc.left > maxhmargin)
         rc.left = maxhmargin;
     if (rc.right > maxhmargin)

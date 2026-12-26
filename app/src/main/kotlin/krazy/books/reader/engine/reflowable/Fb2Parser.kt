@@ -1,9 +1,10 @@
 package krazy.books.reader.engine.reflowable
 
 import android.util.Base64
-import android.util.Log
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
+import krazy.books.reader.services.crash.CrashLogLevel
+import krazy.books.reader.services.crash.CrashReporter
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
@@ -56,7 +57,8 @@ internal object Fb2Parser {
 
         parseMetadataAndBinaries(bytes, meta, imageBinaries, imageMimes, fonts, coverHrefHolder)
 
-        Log.d(
+        CrashReporter.logReader(
+            CrashLogLevel.DEBUG,
             TAG,
             "pass 1: images=${imageBinaries.size} fonts=${fonts.binaries.size} " +
                 "faces=${fonts.faceMap.size} meta=${meta.keys}"
@@ -69,7 +71,7 @@ internal object Fb2Parser {
 
         val parserChapters = ArrayList<Pair<String, String>>(64)
         parseBody(bytes, imageBinaries, imageMimes, fontCss, parserChapters)
-        Log.d(TAG, "pass 2: chapters=${parserChapters.size}")
+        CrashReporter.logReader(CrashLogLevel.DEBUG, TAG, "pass 2: chapters=${parserChapters.size}")
 
         val title = meta["book-title"].orEmpty().trim().ifEmpty { fallbackTitle }
         val author = buildAuthor(meta).ifBlank { "Unknown Author" }
@@ -251,7 +253,7 @@ internal object Fb2Parser {
         val text = try {
             parser.nextText()
         } catch (t: Throwable) {
-            Log.w(TAG, "binary '$id' nextText failed", t)
+            CrashReporter.logReader(CrashLogLevel.WARN, TAG, "binary '$id' nextText failed", t)
             return
         }
         val cleaned = text.replace(SPACE_RE, "")
@@ -259,7 +261,7 @@ internal object Fb2Parser {
         val bytes = try {
             Base64.decode(cleaned, Base64.DEFAULT)
         } catch (t: Throwable) {
-            Log.w(TAG, "binary '$id' base64 decode failed", t)
+            CrashReporter.logReader(CrashLogLevel.WARN, TAG, "binary '$id' base64 decode failed", t)
             return
         }
         if (bytes.isEmpty()) return

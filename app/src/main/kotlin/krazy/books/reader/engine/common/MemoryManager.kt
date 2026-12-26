@@ -1,10 +1,12 @@
 package krazy.books.reader.engine.common
 
 import android.os.Handler
-import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
+import krazy.books.crengine.CrengineNative
+import krazy.books.reader.services.crash.CrashLogLevel
+import krazy.books.reader.services.crash.CrashReporter
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -18,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - closeables and views/WebViews (weakly referenced so the manager itself never leaks UI)
  * - delayed Handler callbacks so none can fire after release
  * - trimmable caches so onTrimMemory can free chapter/asset caches without clipping assets
+ * - CREngine native document handles with explicit eviction on close/switch
  *
  * It imposes NO size limits on assets. Memory pressure only clears derived caches; archive
  * resources, inline converted-book assets and currently displayed pages stay intact.
@@ -41,16 +44,29 @@ class MemoryManager {
         val cleanupFn: ((Any) -> Unit)? = null
     )
 
+    /** Tracks CREngine native document handles for explicit eviction. */
+    private data class NativeDocumentEntry(
+        val handle: Long,
+        val uri: String,
+        val format: String,
+        val openedAt: Long = System.currentTimeMillis()
+    )
+
     private val resources = ConcurrentHashMap.newKeySet<ResourceEntry>()
     private val pendingRunnables = ConcurrentHashMap.newKeySet<Pair<Handler, Runnable>>()
     private val children = ConcurrentHashMap.newKeySet<Destroyable>()
     private val closeables = ConcurrentHashMap.newKeySet<WeakReference<AutoCloseable>>()
     private val views = ConcurrentHashMap.newKeySet<WeakReference<View>>()
     private val trimmables = ConcurrentHashMap.newKeySet<Trimmable>()
+    private val nativeDocuments = ConcurrentHashMap.newKeySet<NativeDocumentEntry>()
     private val isDestroyed = AtomicBoolean(false)
 
     val destroyed: Boolean
         get() = isDestroyed.get()
+
+    /** Number of CREngine native documents currently tracked. */
+    val nativeDocumentCount: Int
+        get() = nativeDocuments.size
 
     fun <T : Any> registerResource(resource: T, cleanupFn: ((T) -> Unit)? = null): T {
         if (isDestroyed.get()) return resource
@@ -64,10 +80,46 @@ class MemoryManager {
             runCatching {
                 if (entry.cleanupFn != null) entry.cleanupFn.invoke(entry.resource)
                 else cleanupResource(entry.resource)
-            }.onFailure { Log.w(TAG, "resource unregister cleanup failed", it) }
+            }.onFailure { CrashReporter.logReader(CrashLogLevel.WARN, TAG, "resource unregister cleanup failed", it) }
             return true
         }
         return false
+    }
+
+    /**
+     * Register a CREngine native document handle for lifecycle tracking and memory reporting.
+     * The handle is owned by [CrengineDocument]; eviction here only removes tracking and must
+     * never call nativeDestroy directly (that would double-free with the owner's close()).
+     * Actual document destruction happens through the registered engine resource cleanup.
+     */
+    fun registerNativeDocument(handle: Long, uri: String, format: String) {
+        if (isDestroyed.get() || handle == 0L) return
+        nativeDocuments.add(NativeDocumentEntry(handle, uri, format))
+    }
+
+    /**
+     * Remove a CREngine native document from tracking. The owning engine's close() (invoked via
+     * the registered resource cleanup) remains responsible for nativeDestroy. Safe to call
+     * multiple times; returns false if the handle was not tracked.
+     */
+    fun evictNativeDocument(handle: Long): Boolean {
+        if (handle == 0L) return false
+        val entry = nativeDocuments.firstOrNull { it.handle == handle } ?: return false
+        return nativeDocuments.remove(entry)
+    }
+
+    /** Stop tracking all CREngine native documents. Owners still close via resource cleanup. */
+    fun evictAllNativeDocuments() {
+        nativeDocuments.clear()
+    }
+
+    /** Returns memory info from CREngine native layer, or null if no documents tracked. */
+    fun nativeMemoryInfo(): String? {
+        if (nativeDocuments.isEmpty()) return null
+        val first = nativeDocuments.first()
+        return runCatching {
+            CrengineNative.nativeGetMemoryInfo(first.handle)
+        }.getOrNull()
     }
 
     fun <T : Destroyable> registerChild(child: T): T {
@@ -153,7 +205,7 @@ class MemoryManager {
             try {
                 trimmable.onTrimMemory(level)
             } catch (t: Throwable) {
-                Log.w(TAG, "trimMemory callback failed", t)
+                CrashReporter.logReader(CrashLogLevel.WARN, TAG, "trimMemory callback failed", t)
             }
         }
     }
@@ -167,26 +219,29 @@ class MemoryManager {
         }
         pendingRunnables.clear()
 
+        // Explicitly evict all CREngine native documents before releasing other resources.
+        evictAllNativeDocuments()
+
         val resourceSnapshot = resources.toList()
         for (entry in resourceSnapshot) {
             try {
                 if (entry.cleanupFn != null) entry.cleanupFn.invoke(entry.resource)
                 else cleanupResource(entry.resource)
             } catch (t: Throwable) {
-                Log.w(TAG, "resource cleanup failed", t)
+                CrashReporter.logReader(CrashLogLevel.WARN, TAG, "resource cleanup failed", t)
             }
         }
         resources.clear()
 
         val childSnapshot = children.toList()
         for (child in childSnapshot) {
-            try { child.destroy() } catch (t: Throwable) { Log.w(TAG, "child destroy failed", t) }
+            try { child.destroy() } catch (t: Throwable) { CrashReporter.logReader(CrashLogLevel.WARN, TAG, "child destroy failed", t) }
         }
         children.clear()
 
         val closeableSnapshot = closeables.toList()
         for (ref in closeableSnapshot) {
-            try { ref.get()?.close() } catch (t: Throwable) { Log.w(TAG, "closeable cleanup failed", t) }
+            try { ref.get()?.close() } catch (t: Throwable) { CrashReporter.logReader(CrashLogLevel.WARN, TAG, "closeable cleanup failed", t) }
         }
         closeables.clear()
 
@@ -200,7 +255,7 @@ class MemoryManager {
                     (view.parent as? ViewGroup)?.removeView(view)
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "view cleanup failed", t)
+                CrashReporter.logReader(CrashLogLevel.WARN, TAG, "view cleanup failed", t)
             }
         }
         views.clear()
@@ -215,7 +270,7 @@ class MemoryManager {
                 else -> Unit
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "resource fallback cleanup failed", t)
+            CrashReporter.logReader(CrashLogLevel.WARN, TAG, "resource fallback cleanup failed", t)
         }
     }
 
@@ -227,6 +282,6 @@ class MemoryManager {
         try { webView.loadUrl("about:blank") } catch (_: Throwable) {}
         try { webView.removeAllViews() } catch (_: Throwable) {}
         try { (webView.parent as? ViewGroup)?.removeView(webView) } catch (_: Throwable) {}
-        try { webView.destroy() } catch (t: Throwable) { Log.w(TAG, "webView.destroy failed", t) }
+        try { webView.destroy() } catch (t: Throwable) { CrashReporter.logReader(CrashLogLevel.WARN, TAG, "webView.destroy failed", t) }
     }
 }

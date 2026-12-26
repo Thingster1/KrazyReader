@@ -7,7 +7,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import android.os.Environment
-import android.util.Log
+import krazy.books.reader.services.crash.CrashLogLevel
+import krazy.books.reader.services.crash.CrashReporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -392,7 +393,7 @@ class DictionaryEngine(private val context: Context) {
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Throwable) {
-                            Log.w(TAG, "Dictionary lookup failed for ${record.id}", failure)
+                            CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Dictionary lookup failed for ${record.id}", failure)
                             emptyList()
                         } finally {
                             lookupContext.remove()
@@ -616,7 +617,7 @@ class DictionaryEngine(private val context: Context) {
                     nextBlock = refs.getOrNull(position + 1),
                     out = hits
                 )
-            }.onFailure { Log.w(TAG, "MDict block lookup failed for ${record.id}", it) }
+            }.onFailure { CrashReporter.logReader(CrashLogLevel.WARN, TAG, "MDict block lookup failed for ${record.id}", it) }
         }
         return hits.map { (word, definition) ->
             DictionaryDefinition(
@@ -665,7 +666,7 @@ class DictionaryEngine(private val context: Context) {
                     }
                 }
             }
-        }.onFailure { Log.w(TAG, "Babylon lookup failed for ${record.id}", it) }
+        }.onFailure { CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Babylon lookup failed for ${record.id}", it) }
         return out
     }
 
@@ -1027,7 +1028,7 @@ class DictionaryEngine(private val context: Context) {
                     }
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "Babylon stream error for ${record.id}", t)
+                CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Babylon stream error for ${record.id}", t)
             } finally {
                 runCatching { pipedOut.close() }
             }
@@ -1298,7 +1299,7 @@ class DictionaryEngine(private val context: Context) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) {
-                Log.w(TAG, "Index build failed for $id", t)
+                CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Index build failed for $id", t)
             } finally {
                 building.remove(id)
             }
@@ -1312,7 +1313,7 @@ class DictionaryEngine(private val context: Context) {
         val format = formatOf(record) ?: return
         val fingerprint = refreshFingerprint(record)
         if (fingerprint == null) {
-            Log.w(TAG, "Skipping index for ${record.id}: source fingerprint unavailable")
+            CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Skipping index for ${record.id}: source fingerprint unavailable")
             persistRecord(record.copy(indexed = false, indexState = INDEX_STATE_ERROR))
             return
         }
@@ -1325,7 +1326,7 @@ class DictionaryEngine(private val context: Context) {
                 DictionaryFormat.BABYLON -> buildBabylonIndex(record, fingerprint, isActive)
             }
         }.getOrElse {
-            Log.w(TAG, "Index build failed for ${record.id}", it)
+            CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Index build failed for ${record.id}", it)
             IndexBuildOutcome(record.entryCount)
         }
         if (!isActive()) return // Cancelled: leave the record so it can rebuild later.
@@ -1400,7 +1401,7 @@ class DictionaryEngine(private val context: Context) {
             return IndexBuildOutcome(count)
         }
         val built = builder.build(indexStore.fileFor(record.id), isActive)
-        return IndexBuildOutcome(count, null).also { if (!built) Log.w(TAG, "StarDict index write failed") }
+        return IndexBuildOutcome(count, null).also { if (!built) CrashReporter.logReader(CrashLogLevel.WARN, TAG, "StarDict index write failed") }
     }
 
     private fun buildDictIndex(
@@ -1453,7 +1454,7 @@ class DictionaryEngine(private val context: Context) {
             return IndexBuildOutcome(count)
         }
         val built = builder.build(indexStore.fileFor(record.id), isActive)
-        return IndexBuildOutcome(count, null).also { if (!built) Log.w(TAG, "dictd index write failed") }
+        return IndexBuildOutcome(count, null).also { if (!built) CrashReporter.logReader(CrashLogLevel.WARN, TAG, "dictd index write failed") }
     }
 
     private fun addDictIndexLine(
@@ -1513,7 +1514,7 @@ class DictionaryEngine(private val context: Context) {
             description = sanitizeDefinition(result.description),
             language = result.encoding
         )
-        if (!built) Log.w(TAG, "MDict index write failed")
+        if (!built) CrashReporter.logReader(CrashLogLevel.WARN, TAG, "MDict index write failed")
         return IndexBuildOutcome(result.count, metadata)
     }
 
@@ -1549,7 +1550,7 @@ class DictionaryEngine(private val context: Context) {
             return IndexBuildOutcome(count)
         }
         val built = builder.build(indexStore.fileFor(record.id), isActive)
-        if (!built) Log.w(TAG, "Babylon index write failed")
+        if (!built) CrashReporter.logReader(CrashLogLevel.WARN, TAG, "Babylon index write failed")
         return IndexBuildOutcome(count, metadata)
     }
 
@@ -1916,7 +1917,7 @@ class DictionaryEngine(private val context: Context) {
                         })
                     }
                 } catch (t: Throwable) {
-                    Log.w(TAG, "7-Zip stream extraction error for $fileName", t)
+                    CrashReporter.logReader(CrashLogLevel.WARN, TAG, "7-Zip stream extraction error for $fileName", t)
                 } finally {
                     runCatching { archive?.close() }
                     runCatching { pipedOut.close() }

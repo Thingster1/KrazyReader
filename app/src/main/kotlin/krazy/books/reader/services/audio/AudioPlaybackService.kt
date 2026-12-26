@@ -299,6 +299,10 @@ object AudioPlayerController {
     @Volatile
     var onTtsPageFinishedCallback: (() -> Unit)? = null
 
+    /** Invoked when the user manually navigates to a new page (tap/swipe/goTo). TTS should resume from the new page. */
+    @Volatile
+    var onManualPageNavigated: (() -> Unit)? = null
+
     private val _state = MutableStateFlow(AudioPlaybackState())
     val state: StateFlow<AudioPlaybackState> = _state.asStateFlow()
 

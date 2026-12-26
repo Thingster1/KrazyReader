@@ -303,7 +303,10 @@ set_target_properties(krazycrengine PROPERTIES
 )
 
 target_compile_definitions(krazycrengine PRIVATE
+    LINUX=1
+    _LINUX=1
     LVLONG_FILE_SUPPORT=1
+    CR_EMULATE_GETTEXT=1
 )
 
 target_include_directories(krazycrengine PRIVATE

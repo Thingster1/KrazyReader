@@ -6,6 +6,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import krazy.books.crengine.CrengineFonts
 import krazy.books.reader.data.coil.BookCoverFetcher
 import krazy.books.reader.data.db.KrazyDatabase
 import krazy.books.reader.data.preferences.SettingsRepository
@@ -21,6 +22,11 @@ import kotlinx.coroutines.launch
 
 class KrazyApplication : Application(), ImageLoaderFactory {
 
+    companion object {
+        @Volatile
+        var instance: KrazyApplication? = null
+    }
+
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: KrazyDatabase by lazy { KrazyDatabase.getInstance(this) }
@@ -35,8 +41,15 @@ class KrazyApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         CrashReporter.install(this)
+        CrashReporter.setProcessStateSummary(this, "app", null, "startup")
+        // Register CREngine fonts synchronously before any document can be opened.
+        runCatching {
+            CrengineFonts.ensureFontsInstalled(this, settingsRepository.rflSettings.value.fontsFolderPath)
+        }
         appScope.launch {
+            runCatching { CrashReporter.captureHistoricalProcessExits(this@KrazyApplication) }
             runCatching { SevenZipArchives.ensureInitialized() }
             // Touch dictionaryEngine after 7-Zip init so any BZ2 dictionary
             // restored at startup has native archive support ready.

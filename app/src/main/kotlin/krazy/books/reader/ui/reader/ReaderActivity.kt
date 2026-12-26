@@ -90,11 +90,15 @@ import krazy.books.reader.model.ViewerCategory
 import krazy.books.reader.model.withReaderTheme
 import krazy.books.reader.services.audio.AudioPlayerController
 import krazy.books.reader.services.audio.TtsChapterItem
+import krazy.books.reader.services.crash.CrashLog
+import krazy.books.reader.services.crash.CrashLogLevel
+import krazy.books.reader.services.crash.CrashReporter
 import krazy.books.reader.services.dictionary.DictionaryDefinition
 import krazy.books.reader.services.permissions.AppPermissions
 import krazy.books.reader.services.sync.BrowserBridge
 import krazy.books.reader.ui.companion.CompanionOverlay
 import krazy.books.reader.ui.companion.CompanionTab
+import krazy.books.reader.ui.components.CrashReportDialog
 import krazy.books.reader.ui.components.DictionaryPager
 import krazy.books.reader.ui.components.ShelfLinkQuery
 import krazy.books.reader.ui.components.StorageWalkerFullScreen
@@ -141,12 +145,17 @@ class ReaderActivity : FragmentActivity() {
     private val currentBookFlow = MutableStateFlow<BookEntity?>(null)
     private val loadingFlow = MutableStateFlow(true)
     private val errorMessageFlow = MutableStateFlow<String?>(null)
+    private val readerCrashLogsFlow = MutableStateFlow<List<CrashLog>?>(null)
     private val finishedPromptFlow = MutableStateFlow<BookEntity?>(null)
 
     private var bookObserverJob: Job? = null
     private var originalPdfUri: Uri? = null
     private var reflowTempEpubFile: File? = null
     private val showSaveReflowPromptFlow = MutableStateFlow(false)
+    @Volatile
+    private var processBookFormat: String? = null
+    @Volatile
+    private var processOpenStage: String = "created"
     private var sessionStartMs: Long = System.currentTimeMillis()
     private var pagesTurnedInSession: Int = 0
 
@@ -184,12 +193,35 @@ class ReaderActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        updateProcessState(processOpenStage)
+    }
+
+    private fun updateProcessState(stage: String, format: String? = processBookFormat) {
+        processOpenStage = stage
+        if (!format.isNullOrBlank()) processBookFormat = format
+        CrashReporter.setProcessStateSummary(
+            applicationContext,
+            "reader",
+            processBookFormat,
+            processOpenStage
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         app = application as KrazyApplication
         sessionStartMs = System.currentTimeMillis()
+        updateProcessState("launching")
+        CrashReporter.logReader(
+            CrashLogLevel.INFO,
+            "ReaderActivity",
+            "onCreate intent=${intent?.action} data=${intent?.data} type=${intent?.type}"
+        )
 
+        loadPendingCrashReports()
         handleIncomingIntent(intent)
 
         setContent {
@@ -197,6 +229,7 @@ class ReaderActivity : FragmentActivity() {
             val book by currentBookFlow.collectAsState()
             val isLoading by loadingFlow.collectAsState()
             val errorMessage by errorMessageFlow.collectAsState()
+            val readerCrashLogs by readerCrashLogsFlow.collectAsState()
             val showSaveReflowPrompt by showSaveReflowPromptFlow.collectAsState()
             val finishedPrompt by finishedPromptFlow.collectAsState()
 
@@ -350,7 +383,7 @@ class ReaderActivity : FragmentActivity() {
                                 }
                                 val chapterMeasurements: List<ChapterMeasurement> =
                                     if (showCompanionOverlay && active is ReflowableViewerHost) {
-                                        active.chapterMeasurer.measurements.collectAsState().value
+                                        active.chapterIndex.measurements.collectAsState().value
                                     } else {
                                         emptyList()
                                     }
@@ -1138,6 +1171,16 @@ class ReaderActivity : FragmentActivity() {
                                 }
                             }
                         }
+
+                        readerCrashLogs?.let { logs ->
+                            CrashReportDialog(
+                                logs = logs,
+                                onDismiss = {
+                                    CrashReporter.markHandled(this@ReaderActivity)
+                                    readerCrashLogsFlow.value = null
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -1156,10 +1199,19 @@ class ReaderActivity : FragmentActivity() {
             else -> intent?.data
         }
         if (uri == null) {
-            errorMessageFlow.value = "No document URI supplied to ReaderActivity."
+            val message = "No document URI supplied to ReaderActivity."
+            errorMessageFlow.value = message
             loadingFlow.value = false
+            updateProcessState("missing_uri")
+            reportReaderFailure(IllegalStateException(message), "Missing document URI")
             return
         }
+        updateProcessState("intent_received")
+        CrashReporter.logReader(
+            CrashLogLevel.INFO,
+            "ReaderActivity",
+            "Incoming document action=${intent?.action} uri=$uri type=${intent?.type}"
+        )
         if (uri.scheme == "content") {
             runCatching {
                 contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1172,6 +1224,12 @@ class ReaderActivity : FragmentActivity() {
     private fun openUri(uri: Uri, explicitMime: String?, bookId: Long?) {
         loadingFlow.value = true
         errorMessageFlow.value = null
+        updateProcessState("sniffing_format")
+        CrashReporter.logReader(
+            CrashLogLevel.INFO,
+            "ReaderActivity",
+            "openUri uri=$uri mime=$explicitMime bookId=$bookId"
+        )
         lifecycleScope.launch {
             try {
                 activeHostFlow.value?.release()
@@ -1180,6 +1238,12 @@ class ReaderActivity : FragmentActivity() {
                 val format = withContext(Dispatchers.IO) {
                     FormatSniffer.sniff(contentResolver, uri, explicitMime)
                 } ?: throw ReaderException.UnsupportedFormat("Unsupported or unrecognized file format.")
+                updateProcessState("preparing", format.name)
+                CrashReporter.logReader(
+                    CrashLogLevel.INFO,
+                    "ReaderActivity",
+                    "Format resolved format=$format category=${format.category}"
+                )
 
                 val dbBook = withContext(Dispatchers.IO) {
                     val dao = app.database.bookDao()
@@ -1225,9 +1289,16 @@ class ReaderActivity : FragmentActivity() {
                     ViewerCategory.AUDIO -> AudioViewerHost(this@ReaderActivity, format, app.settingsRepository)
                 }
 
+                updateProcessState("opening", format.name)
                 withContext(Dispatchers.IO) {
                     host.open(uri, savedLocator)
                 }
+                updateProcessState("opened", format.name)
+                CrashReporter.logReader(
+                    CrashLogLevel.INFO,
+                    "ReaderActivity",
+                    "Document opened host=${host.javaClass.simpleName} format=$format uri=$uri"
+                )
                 if (host is AudioViewerHost) {
                     ensurePostNotificationsRequested()
                 }
@@ -1236,7 +1307,70 @@ class ReaderActivity : FragmentActivity() {
             } catch (e: Throwable) {
                 errorMessageFlow.value = e.message ?: getString(R.string.error_corrupt_file)
                 loadingFlow.value = false
+                updateProcessState("open_failed")
+                reportReaderFailure(e, "Failed to open document")
             }
+        }
+    }
+
+    private fun loadPendingCrashReports() {
+        lifecycleScope.launch {
+            val logs = runCatching {
+                withContext(Dispatchers.IO) {
+                    CrashReporter.loadPendingCrashLogs(applicationContext)
+                }
+            }.onFailure { failure ->
+                CrashReporter.logReader(
+                    CrashLogLevel.ERROR,
+                    "ReaderActivity",
+                    "Failed loading pending crash reports",
+                    failure
+                )
+            }.getOrNull()
+            if (!logs.isNullOrEmpty()) {
+                CrashReporter.logReader(
+                    CrashLogLevel.WARN,
+                    "ReaderActivity",
+                    "Loaded ${logs.size} pending crash report(s)"
+                )
+                readerCrashLogsFlow.value = logs
+            }
+        }
+    }
+
+    private fun reportReaderFailure(throwable: Throwable, reason: String) {
+        CrashReporter.logReader(
+            CrashLogLevel.ERROR,
+            "ReaderActivity",
+            reason,
+            throwable
+        )
+        lifecycleScope.launch {
+            val logs = withContext(Dispatchers.IO) {
+                val timestamp = System.currentTimeMillis()
+                val threadName = "ReaderActivity: $reason"
+                val recorded = CrashReporter.recordCrash(
+                    context = applicationContext,
+                    threadName = threadName,
+                    throwable = throwable,
+                    timestampMs = timestamp
+                )
+                val pending = if (recorded != null) {
+                    CrashReporter.loadPendingCrashLogs(applicationContext)
+                } else {
+                    null
+                }
+                pending?.takeIf { it.isNotEmpty() }
+                    ?: listOf(
+                        CrashReporter.createCrashLog(
+                            context = applicationContext,
+                            threadName = threadName,
+                            throwable = throwable,
+                            timestampMs = timestamp
+                        )
+                    )
+            }
+            readerCrashLogsFlow.value = logs
         }
     }
 
@@ -1278,6 +1412,12 @@ class ReaderActivity : FragmentActivity() {
 
         originalPdfUri = pdfUri
         loadingFlow.value = true
+        updateProcessState("pdf_reflow_converting", "PDF")
+        CrashReporter.logReader(
+            CrashLogLevel.INFO,
+            "ReaderActivity",
+            "PDF reflow requested uri=$pdfUri"
+        )
         lifecycleScope.launch {
             try {
                 reflowTempEpubFile?.let { old ->
@@ -1296,12 +1436,21 @@ class ReaderActivity : FragmentActivity() {
                 reflowTempEpubFile = tempEpub
                 currentHost.release()
                 val rflHost = ReflowableViewerHost(this@ReaderActivity, BookFormat.EPUB, app.settingsRepository)
+                updateProcessState("pdf_reflow_opening", BookFormat.EPUB.name)
                 withContext(Dispatchers.IO) { rflHost.open(Uri.fromFile(tempEpub), null) }
                 activeHostFlow.value = rflHost
                 loadingFlow.value = false
+                updateProcessState("opened", BookFormat.EPUB.name)
+                CrashReporter.logReader(
+                    CrashLogLevel.INFO,
+                    "ReaderActivity",
+                    "PDF reflow opened tempEpub=${tempEpub.absolutePath}"
+                )
             } catch (e: Throwable) {
                 errorMessageFlow.value = "PDF Reflow failed safely: ${e.message}"
                 loadingFlow.value = false
+                updateProcessState("pdf_reflow_failed")
+                reportReaderFailure(e, "PDF reflow failed")
             }
         }
     }
@@ -1475,7 +1624,7 @@ class ReaderActivity : FragmentActivity() {
                 totalChapters = meta.totalChapters.coerceAtLeast(1)
             )
             if (host is ReflowableViewerHost) {
-                val stats = host.chapterMeasurer.measurements.value.map { m ->
+                val stats = host.chapterIndex.measurements.value.map { m ->
                     ChapterStatEntity(
                         bookId = book.id,
                         chapterIndex = m.chapterIndex,
@@ -1621,8 +1770,8 @@ private fun ReflowablePageCountBadge(
     modifier: Modifier = Modifier
 ) {
     if (toolbarsVisible) return
-    val liveTotalPages by host.chapterMeasurer.totalPages.collectAsState()
-    val isMeasuring by host.chapterMeasurer.isMeasuring.collectAsState()
+    val liveTotalPages by host.chapterIndex.totalPages.collectAsState()
+    val isMeasuring by host.chapterIndex.isMeasuring.collectAsState()
     Surface(
         shape = RoundedCornerShape(6.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),

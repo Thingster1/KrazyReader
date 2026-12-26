@@ -144,14 +144,10 @@ fun ReaderSettingsSheet(
     var currentTab by remember(activeCategory) { mutableStateOf(defaultTab) }
     val scope = rememberCoroutineScope()
 
-    // Debounced RFL updates to avoid spamming repo/apply on every slider tick
-    val rflDebounceScope = rememberCoroutineScope()
-    var rflDebounceJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    val debouncedRflUpdate: ((RflSettings) -> RflSettings) -> Unit = remember(settingsRepo) {
+    // Immediate updates for responsiveness, no blocking or delayed persistence lag
+    val immediateRflUpdate: ((RflSettings) -> RflSettings) -> Unit = remember(settingsRepo) {
         { transform ->
-            rflDebounceJob?.cancel()
-            rflDebounceJob = rflDebounceScope.launch {
-                kotlinx.coroutines.delay(220)
+            scope.launch {
                 settingsRepo.updateRflSettings(transform)
                 onSettingsApplied()
             }
@@ -218,7 +214,7 @@ fun ReaderSettingsSheet(
                 when (currentTab) {
                     SettingsFragmentTab.RFL -> RflSettingsFragment(
                         rfl = rflSettings,
-                        onUpdate = debouncedRflUpdate,
+                        onUpdate = immediateRflUpdate,
                         onImportDictionary = onImportDictionary,
                         onPickFontsFolder = onPickFontsFolder
                     )

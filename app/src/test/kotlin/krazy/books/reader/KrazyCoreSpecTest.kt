@@ -366,17 +366,13 @@ class KrazyCoreSpecTest {
     }
 
     @Test
-    fun `rfl hyphenation resolves auto by default and honors book override`() {
+    fun `rfl hyphenation resolves auto by default and honors mode override`() {
         val rfl = RflSettings()
         assertEquals(krazy.books.reader.model.HyphenationMode.AUTO, rfl.effectiveHyphenationMode())
-        val noneUser = rfl.copy(
-            hyphenation = SettingValue(
-                useBookValue = false,
-                userValue = krazy.books.reader.model.HyphenationMode.NONE,
-                bookValue = krazy.books.reader.model.HyphenationMode.AUTO
-            )
-        )
-        assertEquals(krazy.books.reader.model.HyphenationMode.NONE, noneUser.effectiveHyphenationMode())
+        val offUser = rfl.copy(hyphenation = false)
+        assertEquals(krazy.books.reader.model.HyphenationMode.OFF, offUser.effectiveHyphenationMode())
+        val manual = rfl.copy(hyphenationMode = krazy.books.reader.model.HyphenationMode.MANUAL)
+        assertEquals(krazy.books.reader.model.HyphenationMode.MANUAL, manual.effectiveHyphenationMode())
     }
 
     @Test

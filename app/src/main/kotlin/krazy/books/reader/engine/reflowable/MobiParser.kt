@@ -3,11 +3,12 @@ package krazy.books.reader.engine.reflowable
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.util.Log
 import krazy.books.reader.engine.common.BoundedStreams
 import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.ReaderException
+import krazy.books.reader.services.crash.CrashLogLevel
+import krazy.books.reader.services.crash.CrashReporter
 import krazy.libmobi.MobiHeaderReader
 import krazy.libmobi.MobiNative
 import java.io.File
@@ -124,13 +125,23 @@ object MobiParser {
         } catch (e: ReaderException) {
             throw e
         } catch (e: LinkageError) {
-            Log.e(TAG, "libmobi native library failed to load for ${file.name}", e)
+            CrashReporter.logReader(
+                CrashLogLevel.ERROR,
+                TAG,
+                "libmobi native library failed to load for ${file.name}",
+                e
+            )
             throw ReaderException.NativeParserFailure(
                 "libmobi native library failed to load: ${e.rootMessage()}",
                 e
             )
         } catch (t: Throwable) {
-            Log.e(TAG, "libmobi metadata extraction failed for ${file.name}", t)
+            CrashReporter.logReader(
+                CrashLogLevel.ERROR,
+                TAG,
+                "libmobi metadata extraction failed for ${file.name}",
+                t
+            )
             throw ReaderException.NativeParserFailure(
                 "libmobi metadata extraction failed: ${t.rootMessage()}",
                 t
@@ -213,14 +224,24 @@ object MobiParser {
             throw e
         } catch (e: LinkageError) {
             runCatching { assetDir.deleteRecursively() }
-            Log.e(TAG, "libmobi native library failed to load for ${file.name}", e)
+            CrashReporter.logReader(
+                CrashLogLevel.ERROR,
+                TAG,
+                "libmobi native library failed to load for ${file.name}",
+                e
+            )
             throw ReaderException.NativeParserFailure(
                 "libmobi native library failed to load: ${e.rootMessage()}",
                 e
             )
         } catch (t: Throwable) {
             runCatching { assetDir.deleteRecursively() }
-            Log.e(TAG, "libmobi parsing failed for ${file.name}", t)
+            CrashReporter.logReader(
+                CrashLogLevel.ERROR,
+                TAG,
+                "libmobi parsing failed for ${file.name}",
+                t
+            )
             throw ReaderException.NativeParserFailure(
                 "libmobi parsing failed: ${t.rootMessage()}",
                 t
