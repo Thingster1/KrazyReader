@@ -23,6 +23,8 @@ import krazy.books.reader.data.scanner.CoverResolver
 import krazy.books.reader.engine.common.BoundedStreams
 import krazy.books.reader.engine.reflowable.MobiParser
 import krazy.books.reader.model.BookFormat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -44,7 +46,7 @@ class BookCoverFetcher(
     private val options: Options
 ) : Fetcher {
 
-    override suspend fun fetch(): FetchResult? {
+    override suspend fun fetch(): FetchResult? = withContext(Dispatchers.IO) {
         val cacheDir = File(context.cacheDir, "cover_cache").apply { mkdirs() }
         val hashed = sha256(data.cacheKey.ifBlank { data.uriString + "#" + data.coverPath })
         val cachedFile = File(cacheDir, "$hashed.jpg")
@@ -52,7 +54,7 @@ class BookCoverFetcher(
         if (cachedFile.exists() && cachedFile.length() > 100) {
             val bmp = BitmapFactory.decodeFile(cachedFile.absolutePath)
             if (bmp != null) {
-                return DrawableResult(
+                return@withContext DrawableResult(
                     drawable = android.graphics.drawable.BitmapDrawable(context.resources, bmp),
                     isSampled = true,
                     dataSource = DataSource.DISK
@@ -60,8 +62,9 @@ class BookCoverFetcher(
             }
         }
 
-        val uri = runCatching { Uri.parse(data.uriString) }.getOrNull() ?: return null
-        val extracted = runCatching { extractDownsampledCover(uri, data.format) }.getOrNull() ?: return null
+        val uri = runCatching { Uri.parse(data.uriString) }.getOrNull() ?: return@withContext null
+        val extracted = runCatching { extractDownsampledCover(uri, data.format) }.getOrNull()
+            ?: return@withContext null
 
         runCatching {
             FileOutputStream(cachedFile).use { out ->
@@ -69,7 +72,7 @@ class BookCoverFetcher(
             }
         }
 
-        return DrawableResult(
+        DrawableResult(
             drawable = android.graphics.drawable.BitmapDrawable(context.resources, extracted),
             isSampled = true,
             dataSource = DataSource.DISK

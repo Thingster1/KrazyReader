@@ -136,6 +136,7 @@ import krazy.books.reader.services.crash.CrashReporter
 import krazy.books.reader.services.permissions.AppPermissions
 import krazy.books.reader.services.security.SecurityManager
 import krazy.books.reader.services.sync.CloudSyncManager
+import krazy.books.reader.services.sync.OAuthBridge
 import krazy.books.reader.ui.companion.CompanionOverlay
 import krazy.books.reader.ui.companion.CompanionTab
 import krazy.books.reader.ui.components.BookDescriptionText
@@ -193,6 +194,7 @@ class LibraryActivity : FragmentActivity() {
         enableEdgeToEdge()
         app = application as KrazyApplication
         applyShelfIntentExtras(intent)
+        handleOAuthIntent(intent)
 
         setContent {
             val groupedBooks by viewModel.groupedBooks.collectAsState()
@@ -256,7 +258,9 @@ class LibraryActivity : FragmentActivity() {
             }.collectAsState(initial = emptyList())
             var batchEditRequest by remember { mutableStateOf<ShelfBatchEditRequest?>(null) }
             var showFoldersPanel by remember { mutableStateOf(false) }
-            var showSyncPanel by remember { mutableStateOf(false) }
+            var showSyncPanel by remember {
+                mutableStateOf(intent.getStringExtra(EXTRA_BROWSER_URL) != null)
+            }
             var showThemePanel by remember { mutableStateOf(false) }
             var showCompanion by remember { mutableStateOf(false) }
             var showKmcSheet by remember { mutableStateOf(false) }
@@ -267,32 +271,6 @@ class LibraryActivity : FragmentActivity() {
             var editingBook by remember { mutableStateOf<BookEntity?>(null) }
             var showArrangeSortMenu by remember { mutableStateOf(false) }
             var arrangeEditLevel by remember { mutableIntStateOf(1) } // 1 = Parent, 2 = Child
-
-            val pickMultipleDictionariesLauncher = rememberLauncherForActivityResult(
-                ActivityResultContracts.OpenMultipleDocuments()
-            ) { uris ->
-                if (uris.isNotEmpty()) {
-                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                        val pending = uris.map { uri ->
-                            runCatching {
-                                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            var name = "dictionary"
-                            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                                if (nameIndex != -1 && cursor.moveToFirst()) {
-                                    name = cursor.getString(nameIndex) ?: "dictionary"
-                                }
-                            }
-                            if (name == "dictionary" && uri.lastPathSegment != null) {
-                                name = Uri.parse(uri.lastPathSegment).lastPathSegment ?: "dictionary"
-                            }
-                            uri to name
-                        }
-                        app.dictionaryEngine.importDictionaryUris(pending)
-                    }
-                }
-            }
 
             val lifecycleOwner = LocalLifecycleOwner.current
             var hasAllFilesAccess by remember { mutableStateOf(AppPermissions.hasAllFilesAccess(this@LibraryActivity)) }
@@ -1172,8 +1150,9 @@ class LibraryActivity : FragmentActivity() {
                         // Full-Screen Sync & Book Browser View
                         if (showSyncPanel) {
                             SyncFullScreenView(
+                                initialUrl = intent.getStringExtra(EXTRA_BROWSER_URL),
                                 onBookDownloaded = { uri -> viewModel.importBookUri(uri) },
-                                onSyncCloud = { p, ep, tok -> viewModel.syncCloud(p, ep, tok) },
+                                onSyncCloud = { p, ep, tok, apiKey -> viewModel.syncCloud(p, ep, tok, apiKey) },
                                 onStreamUrl = { url -> viewModel.downloadRemoteBook(url) },
                                 onDismiss = { showSyncPanel = false }
                             )
@@ -1366,7 +1345,9 @@ class LibraryActivity : FragmentActivity() {
                                 app = app,
                                 onDismiss = { showDictionaryDialog = false },
                                 onAddMore = {
-                                    pickMultipleDictionariesLauncher.launch(arrayOf("*/*"))
+                                    showDictionaryDialog = false
+                                    walkerPurpose = "dictionary"
+                                    walkerRequest = StorageWalkerMode.PICK_ANY_FILE
                                 }
                             )
                         }
@@ -1386,6 +1367,12 @@ class LibraryActivity : FragmentActivity() {
                                 title = title,
                                 onFilePicked = { uri ->
                                     when (walkerPurpose) {
+                                        "dictionary" -> {
+                                            val name = uri.lastPathSegment ?: "dictionary"
+                                            lifecycleScope.launch {
+                                                app.dictionaryEngine.importDictionaryUris(listOf(uri to name))
+                                            }
+                                        }
                                         "sdr_import" -> {
                                             pendingSdrBook?.let { viewModel.importKoReaderSdr(it, uri) }
                                             pendingSdrBook = null
@@ -1413,14 +1400,24 @@ class LibraryActivity : FragmentActivity() {
                                     walkerRequest = null
                                 },
                                 onFilesPicked = { uris ->
-                                    uris.forEach { uri ->
-                                        when (walkerPurpose) {
+                                    when (walkerPurpose) {
+                                        "dictionary" -> {
+                                            val pending = uris.map { uri ->
+                                                uri to (uri.lastPathSegment ?: "dictionary")
+                                            }
+                                            lifecycleScope.launch {
+                                                app.dictionaryEngine.importDictionaryUris(pending)
+                                            }
+                                        }
+                                        else -> uris.forEach { uri ->
+                                            when (walkerPurpose) {
                                             "sdr_import" -> {
                                                 if (pendingSdrBook != null) {
                                                     viewModel.importKoReaderSdr(pendingSdrBook!!, uri)
                                                 }
                                             }
                                             else -> viewModel.importBookUri(uri)
+                                            }
                                         }
                                     }
                                     pendingSdrBook = null
@@ -1510,6 +1507,29 @@ class LibraryActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         applyShelfIntentExtras(intent)
+        handleOAuthIntent(intent)
+    }
+
+    private fun handleOAuthIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme != "krazyreader" || uri.host != "oauth") return
+        lifecycleScope.launch {
+            val result = OAuthBridge.handleCallback(this@LibraryActivity, uri)
+            result.onSuccess {
+                viewModel.syncCloud(
+                    when (uri.pathSegments.firstOrNull()) {
+                        "google" -> CloudProvider.GOOGLE_DRIVE
+                        "microsoft" -> CloudProvider.ONEDRIVE
+                        else -> CloudProvider.CUSTOM_SERVER
+                    },
+                    "",
+                    it,
+                    ""
+                )
+            }.onFailure { error ->
+                viewModel.setStatusMessage("OAuth sign-in failed: ${error.message}")
+            }
+        }
     }
 
     private fun applyShelfIntentExtras(intent: Intent?) {
@@ -1542,6 +1562,7 @@ class LibraryActivity : FragmentActivity() {
     companion object {
         const val EXTRA_SHELF_FIELD = "extra_shelf_field"
         const val EXTRA_SHELF_VALUE = "extra_shelf_value"
+        const val EXTRA_BROWSER_URL = "extra_browser_url"
     }
 }
 

@@ -180,9 +180,16 @@ object StorageVolumeEnumerator {
         AppPermissions.hasAllFilesAccess(context)
 
     fun defaultKrazyReaderFolder(context: Context): File? {
-        val primary = discoverMountedDevices(context).firstOrNull { it.isPrimary }?.rootDir
-            ?: runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-            ?: return null
+        val primary = primaryStorage(context) ?: return null
         return File(primary, "Krazy Reader")
     }
+
+    fun defaultDownloadsFolder(context: Context): File? {
+        val primary = primaryStorage(context) ?: return null
+        return File(primary, "Books/Krazy Reader")
+    }
+
+    private fun primaryStorage(context: Context): File? =
+        discoverMountedDevices(context).firstOrNull { it.isPrimary }?.rootDir
+            ?: runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
 }

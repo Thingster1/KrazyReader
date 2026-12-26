@@ -3,6 +3,7 @@ package krazy.books.reader.ui.reader.viewers
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.RectF
 import android.graphics.Color as AndroidColor
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -862,13 +863,17 @@ fun FxlViewerSurface(
     toolbarSettings: ToolbarSettings = ToolbarSettings(),
     onTapLeft: () -> Unit,
     onTapCenter: () -> Unit,
-    onTapRight: () -> Unit
+    onTapRight: () -> Unit,
+    onSelectionChanged: (String) -> Unit = {},
+    onSelectionRectChanged: (android.graphics.RectF?) -> Unit = {},
+    onExternalLink: (String) -> Unit = {}
 ) {
     val locator by host.locatorFlow.collectAsState()
     val turnEpoch by host.turnEpoch.collectAsState()
     val curlBitmap by host.curlSnapshot.collectAsState()
     val totalPages = host.engine?.pageCount ?: 1
     val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
     val swipeThresholdPx = with(density) { toolbarSettings.swipeThresholdDp.coerceIn(24f, 160f).dp.toPx() }
     val tapFrac = toolbarSettings.tapZoneWidthFraction.coerceIn(0.15f, 0.40f)
     val themeSurface = MaterialTheme.colorScheme.surface
@@ -956,15 +961,51 @@ fun FxlViewerSurface(
             .background(surfaceBg)
             .onSizeChanged { viewportSize = it }
             .pointerInput(tapToTurnPages, tapFrac, zoomLock, scale) {
-                detectTapGestures { tap ->
-                    val xRatio = tap.x / size.width
-                    val canTurnByTap = tapToTurnPages && scale <= 1.05f
-                    when {
-                        canTurnByTap && xRatio < tapFrac -> onTapLeft()
-                        canTurnByTap && xRatio > (1f - tapFrac) -> onTapRight()
-                        else -> onTapCenter()
+                detectTapGestures(
+                    onTap = { tap ->
+                        val nx = (tap.x / size.width).coerceIn(0f, 1f)
+                        val ny = (tap.y / size.height).coerceIn(0f, 1f)
+                        if (host.format == BookFormat.PDF) {
+                            var handled = false
+                            scope.launch {
+                                host.linkAt(nx, ny)?.takeIf { it.isNotBlank() }?.let {
+                                    handled = true
+                                    onExternalLink(it)
+                                }
+                            }
+                            if (handled) return@detectTapGestures
+                        }
+                        val xRatio = tap.x / size.width
+                        val canTurnByTap = tapToTurnPages && scale <= 1.05f
+                        when {
+                            canTurnByTap && xRatio < tapFrac -> onTapLeft()
+                            canTurnByTap && xRatio > (1f - tapFrac) -> onTapRight()
+                            else -> onTapCenter()
+                        }
+                    },
+                    onLongPress = { tap ->
+                        if (host.format != BookFormat.PDF) return@detectTapGestures
+                        val nx = (tap.x / size.width).coerceIn(0f, 1f)
+                        val ny = (tap.y / size.height).coerceIn(0f, 1f)
+                        scope.launch {
+                            val selection = host.selectTextAt(nx, ny)
+                            if (selection != null) {
+                                onSelectionChanged(selection.text)
+                                onSelectionRectChanged(
+                                    RectF(
+                                        selection.rect.left * size.width,
+                                        selection.rect.top * size.height,
+                                        selection.rect.right * size.width,
+                                        selection.rect.bottom * size.height
+                                    )
+                                )
+                            } else {
+                                onSelectionChanged("")
+                                onSelectionRectChanged(null)
+                            }
+                        }
                     }
-                }
+                )
             }
             .pointerInput(swipeToTurnPages, swipeThresholdPx, direction, zoomLock, scale) {
                 if (swipeToTurnPages && scale <= 1.05f) {

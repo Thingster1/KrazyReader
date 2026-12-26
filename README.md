@@ -61,10 +61,27 @@ A native Android ebook reader built with **Kotlin** and **Jetpack Compose**, fea
 ### Services
 - **Audio/TTS** (`AudioPlaybackService` + `AudioPlayerController` + `M3uParser`): Media3 `MediaSessionService`, ExoPlayer streaming with retry, M3U playlists, KMC media scanning, TTS paragraph queue across chapters (`TtsTextSanitizer` strips scripts/styles/code/HTML), skips, speed/rate/pitch, notification metadata
 - **Dictionary Engine**: multi‑format import (StarDict, Slob, MDict, Babylon `.bgl`, Dictzip, DICT); enable/disable; lookup; vocabulary notes save; copy definition
-- **Cloud Sync** (`CloudSyncManager`): custom server/WebDAV, Google Drive, OneDrive; resumable Range downloads; reading‑data JSON sync; Notion Markdown/OneNote HTML/KOReader Lua export & import; note style header (`---krazy-note---`)
+- **Cloud Sync** (`CloudSyncManager`): custom server/WebDAV, Google Drive multipart uploads, OneDrive, OneNote page creation, and Supabase REST upserts; resumable Range downloads; reading‑data JSON sync; Notion Markdown/OneNote HTML/KOReader Lua export & import; note style header (`---krazy-note---`)
 - **Security Manager**: Argon2id (80 MB, 3 iters, 16‑byte salt, 32‑byte hash), Android Keystore AES‑GCM, BiometricPrompt, random password generator, session unlock
 - **Crash Reporter**: uncaught‑exception handler, pending‑log storage/loading, dialog review
 - **App Permissions**: all‑files access + notifications runtime request, dialogs, persistent state
+
+### Cloud Sync Setup
+- Google Drive and Microsoft Graph sync currently require an OAuth bearer access token in the Sync screen. OAuth client ID placeholders are in `.env.example`; the account-picker sign-in flow still requires app registrations.
+- Supabase sync expects a `public.reader_sync` table and an authenticated user's access token. Example schema and row-level security policy:
+  ```sql
+  create table public.reader_sync (
+    user_id uuid primary key references auth.users(id) on delete cascade,
+    exported_at bigint not null,
+    payload jsonb not null
+  );
+  alter table public.reader_sync enable row level security;
+  create policy "reader_sync_owner" on public.reader_sync
+    for all to authenticated
+    using (auth.uid() = user_id)
+    with check (auth.uid() = user_id);
+  ```
+  Enter the project URL, anon key, and signed-in user's access token in the Sync screen. Do not put a Supabase service-role key in the app.
 
 ### Rendering & Conversion Pipeline
 - **`CrengineDocument`** JNI wrapper (open/metadata/TOC/page count/render/config/links/current‑page text)
@@ -106,7 +123,7 @@ A native Android ebook reader built with **Kotlin** and **Jetpack Compose**, fea
 
 ### Hinted / Planned but Not Yet Started
 - **Full KF8/AZW3 → EPUB → CREngine pipeline**: implement `MobiToEpubConverter` that extracts KF8 markup, images, embedded fonts, cover, EXTH metadata, TOC/NCX, and assembles a spec‑valid EPUB (mimetype‑first, `META-INF/container.xml`, OPF spine/manifest/guide, NCX + EPUB3 nav, sanitized XHTML chapters preserving CSS/SVG/fonts/images, rewritten internal links). Feed temp EPUB into `CrengineBookEngine`/`CrengineDocument` with locator/progress mapping; guaranteed cleanup via `TempArtifactEntity`.
-- Advanced cloud sync: OAuth‑flowing Google Drive/OneDrive upload/download beyond resumable Range GET; per‑book encryption.
+- Advanced cloud sync: OAuth account-picker sign-in for Google Drive/Microsoft Graph, downloads beyond resumable Range GET, and per-book encryption.
 - AI‑assisted features: chapter‑summary generation, OCR for scanned comics, dynamic font‑subsetting for custom fonts.
 - Expanded FXL support: SVG animation rendering, PDF form field extraction, DjVu progressive decoding.
 - Reader‑side full‑text search across library (indexing backend).

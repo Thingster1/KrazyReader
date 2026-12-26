@@ -32,7 +32,8 @@ import java.io.File
 
 /**
  * Fixed-layout document engine powered by:
- * - MuPDF Fitz (`com.artifex.mupdf.fitz.*`) for PDF, XPS, and SVG (with AndroidSVG fallback)
+ * - MuPDF Fitz (`com.artifex.mupdf.fitz.*`) for PDF and XPS
+ * - AndroidSVG for SVG
  * - DjVuLibre (`com.github.axet.djvulibre.DjvuLibre`) for DJVU / DJV
  * All native resources are deterministically closed/destroyed in `close()`.
  */
@@ -41,6 +42,10 @@ class FxlDocumentEngine(
     private val uri: Uri,
     val format: BookFormat
 ) : Closeable {
+    data class PdfSelection(
+        val text: String,
+        val rect: RectF
+    )
 
     private val resolver = context.contentResolver
     private val mutex = Mutex()
@@ -48,7 +53,7 @@ class FxlDocumentEngine(
     private var fitzDoc: Document? = null
     private var ownedTempFile: File? = null
 
-    private var svgFallbackDoc: SVG? = null
+    private var svgDocument: SVG? = null
     private var svgRawText: String = ""
 
     private var djvuPfd: ParcelFileDescriptor? = null
@@ -177,13 +182,7 @@ class FxlDocumentEngine(
         } ?: throw ReaderException.CorruptArchive("Cannot read SVG stream")
         svgRawText = extractXmlText(raw)
 
-        val fitzAttempt = runCatching {
-            openMuPdfDocument(fallbackTitle, BookFormat.SVG)
-        }
-        if (fitzAttempt.isSuccess && fitzDoc != null) return
-
-        // Safe vector fallback via AndroidSVG if MuPDF rejects non-standalone SVG fragment
-        svgFallbackDoc = runCatching { SVG.getFromString(raw) }.getOrElse { e ->
+        svgDocument = runCatching { SVG.getFromString(raw) }.getOrElse { e ->
             throw ReaderException.NativeParserFailure("Unable to parse SVG: ${e.message}", e)
         }
         pageCount = 1
@@ -282,7 +281,7 @@ class FxlDocumentEngine(
     }
 
     private fun renderSvgFallback(targetW: Int): Bitmap? {
-        val svg = svgFallbackDoc ?: return null
+        val svg = svgDocument ?: return null
         val docW = svg.documentWidth.takeIf { it > 0f } ?: 800f
         val docH = svg.documentHeight.takeIf { it > 0f } ?: 1100f
         val h = (targetW * (docH / docW)).toInt().coerceIn(200, 3600)
@@ -354,6 +353,208 @@ class FxlDocumentEngine(
         }
     }
 
+    suspend fun selectTextAt(pageIndex: Int, normalizedX: Float, normalizedY: Float): PdfSelection? = mutex.withLock {
+        val doc = fitzDoc ?: return@withLock null
+        if (pageIndex !in 0 until pageCount) return@withLock null
+        val page = runCatching { doc.loadPage(pageIndex) }.getOrNull() ?: return@withLock null
+        var st: StructuredText? = null
+        try {
+            st = page.toStructuredText()
+            val pageRect = reflectRect(page.javaClass, page) ?: RectF(0f, 0f, 1f, 1f)
+            val px = normalizedX.coerceIn(0f, 1f) * pageRect.width()
+            val py = normalizedY.coerceIn(0f, 1f) * pageRect.height()
+            var bestText = ""
+            var bestRect: RectF? = null
+            var bestDistance = Float.MAX_VALUE
+
+            for (block in st?.blocks.orEmpty()) {
+                for (line in block?.lines.orEmpty()) {
+                    val lineChars = line?.chars.orEmpty().toList()
+                    for (ch in lineChars) {
+                        val charRect = reflectCharRect(ch)
+                        if (charRect == null) continue
+                        val cx = charRect.centerX()
+                        val cy = charRect.centerY()
+                        val distance = kotlin.math.abs(cx - px) + kotlin.math.abs(cy - py)
+                        val character = runCatching { Character.toChars(ch.c).concatToString() }.getOrNull()
+                            ?: continue
+                        if (distance < bestDistance) {
+                            bestDistance = distance
+                            bestText = character
+                            bestRect = charRect
+                        }
+                    }
+                    if (lineChars.isNotEmpty()) {
+                        val charsNearLine = lineChars.filter { char ->
+                            val r = reflectCharRect(char)
+                            r != null && r.top <= py && r.bottom >= py
+                        }
+                        val hit = charsNearLine.minByOrNull { char ->
+                            val r = reflectCharRect(char) ?: RectF()
+                            kotlin.math.abs(r.centerX() - px)
+                        }
+                        if (hit != null) {
+                            val hitRect = reflectCharRect(hit)
+                            val hitIndex = lineChars.indexOf(hit)
+                            if (hitIndex >= 0 && hitRect != null) {
+                                val left = lineChars.take(hitIndex).lastOrNull { c ->
+                                    !runCatching { Character.toChars(c.c).concatToString() }.getOrDefault("")
+                                        .firstOrNull()
+                                        ?.isWhitespace()
+                                        ?: false
+                                }?.let { reflectCharRect(it) }
+                                val right = lineChars.drop(hitIndex).firstOrNull { c ->
+                                    runCatching { Character.toChars(c.c).concatToString() }.getOrDefault("")
+                                        .firstOrNull()
+                                        ?.isWhitespace()
+                                        ?: false
+                                }?.let { reflectCharRect(it) }
+
+                                val startIndex = lineChars.take(hitIndex).indexOfLast { c ->
+                                    runCatching { Character.toChars(c.c).concatToString() }.getOrDefault("")
+                                        .firstOrNull()
+                                        ?.isWhitespace()
+                                        ?: false
+                                }.let { if (it < 0) 0 else it + 1 }
+                                val endIndex = lineChars.drop(hitIndex).indexOfFirst { c ->
+                                    runCatching { Character.toChars(c.c).concatToString() }.getOrDefault("")
+                                        .firstOrNull()
+                                        ?.isWhitespace()
+                                        ?: false
+                                }.let { if (it < 0) lineChars.size else hitIndex + it }
+
+                                val wordChars = lineChars.subList(startIndex, endIndex)
+                                val wordText = wordChars.joinToString("") { c ->
+                                    runCatching { Character.toChars(c.c).concatToString() }.getOrDefault("")
+                                }.trim()
+                                val wordRect = wordChars.mapNotNull { reflectCharRect(it) }.fold<RectF, RectF?>(
+                                    null
+                                ) { acc, r ->
+                                    if (acc == null) RectF(r) else RectF(
+                                        kotlin.math.min(acc.left, r.left),
+                                        kotlin.math.min(acc.top, r.top),
+                                        kotlin.math.max(acc.right, r.right),
+                                        kotlin.math.max(acc.bottom, r.bottom)
+                                    )
+                                }
+                                if (wordText.isNotBlank() && wordRect != null) {
+                                    bestText = wordText
+                                    bestRect = wordRect
+                                    bestDistance = 0f
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val rect = bestRect ?: return@withLock null
+            PdfSelection(
+                text = bestText,
+                rect = RectF(
+                    (rect.left / pageRect.width()).coerceIn(0f, 1f),
+                    (rect.top / pageRect.height()).coerceIn(0f, 1f),
+                    (rect.right / pageRect.width()).coerceIn(0f, 1f),
+                    (rect.bottom / pageRect.height()).coerceIn(0f, 1f)
+                )
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { st?.destroy() }
+            runCatching { page.destroy() }
+        }
+    }
+
+    suspend fun linkAt(pageIndex: Int, normalizedX: Float, normalizedY: Float): String? = mutex.withLock {
+        val doc = fitzDoc ?: return@withLock null
+        if (pageIndex !in 0 until pageCount) return@withLock null
+        val page = runCatching { doc.loadPage(pageIndex) }.getOrNull() ?: return@withLock null
+        try {
+            val pageRect = reflectRect(page.javaClass, page) ?: RectF(0f, 0f, 1f, 1f)
+            val px = normalizedX.coerceIn(0f, 1f) * pageRect.width()
+            val py = normalizedY.coerceIn(0f, 1f) * pageRect.height()
+            val links = runCatching {
+                page.javaClass.methods.firstOrNull { it.name in setOf("getLinks", "loadLinks") }
+                    ?.apply { isAccessible = true }
+                    ?.invoke(page) as? Array<*>
+            }.getOrNull().orEmpty()
+            for (link in links) {
+                val rect = reflectRect(link?.javaClass, link) ?: continue
+                if (rect.contains(px, py)) {
+                    val uri = reflectString(link, "uri", "url", "href")
+                    if (!uri.isNullOrBlank()) return@withLock uri
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { page.destroy() }
+        }
+    }
+
+    private fun reflectCharRect(ch: Any): RectF? {
+        for (fieldName in listOf("quad", "rect", "bounds")) {
+            val field = runCatching {
+                ch.javaClass.declaredFields.firstOrNull { it.name == fieldName }?.apply { isAccessible = true }?.get(ch)
+            }.getOrNull()
+            reflectRect(field?.javaClass, field)?.let { return it }
+        }
+        for (methodName in listOf("getQuad", "getRect", "getBounds")) {
+            val value = runCatching {
+                ch.javaClass.methods.firstOrNull { it.name == methodName && it.parameterCount == 0 }
+                    ?.apply { isAccessible = true }
+                    ?.invoke(ch)
+            }.getOrNull()
+            reflectRect(value?.javaClass, value)?.let { return it }
+        }
+        return null
+    }
+
+    private fun reflectRect(type: Class<*>?, value: Any?): RectF? {
+        if (type == null || value == null) return null
+        val direct = runCatching {
+            val x0 = type.methods.firstOrNull { it.name == "getX0" }?.invoke(value) as? Number
+            val y0 = type.methods.firstOrNull { it.name == "getY0" }?.invoke(value) as? Number
+            val x1 = type.methods.firstOrNull { it.name == "getX1" }?.invoke(value) as? Number
+            val y1 = type.methods.firstOrNull { it.name == "getY1" }?.invoke(value) as? Number
+            if (x0 != null && y0 != null && x1 != null && y1 != null) {
+                RectF(x0.toFloat(), y0.toFloat(), x1.toFloat(), y1.toFloat())
+            } else null
+        }.getOrNull()
+        if (direct != null) return direct
+
+        val rectFields = listOf("left", "top", "right", "bottom")
+        val values = rectFields.mapNotNull { name ->
+            runCatching {
+                type.declaredFields.firstOrNull { it.name == name }?.apply { isAccessible = true }?.get(value) as? Number
+            }.getOrNull()
+        }
+        if (values.size == 4) return RectF(values[0].toFloat(), values[1].toFloat(), values[2].toFloat(), values[3].toFloat())
+
+        val androidRect = runCatching { value as? RectF }.getOrNull()
+        if (androidRect != null) return RectF(androidRect)
+        return null
+    }
+
+    private fun reflectString(value: Any?, vararg names: String): String? {
+        if (value == null) return null
+        val type = value.javaClass
+        for (name in names) {
+            val field = runCatching {
+                type.declaredFields.firstOrNull { it.name == name }?.apply { isAccessible = true }?.get(value) as? String
+            }.getOrNull()
+            if (!field.isNullOrBlank()) return field
+            val getter = runCatching {
+                type.methods.firstOrNull { it.name == "get${name.replaceFirstChar { it.uppercase() }}" && it.parameterCount == 0 }
+                    ?.apply { isAccessible = true }
+                    ?.invoke(value) as? String
+            }.getOrNull()
+            if (!getter.isNullOrBlank()) return getter
+        }
+        return null
+    }
+
     private fun extractXmlText(xml: String): String {
         return runCatching {
             Jsoup.parse(xml, "", Parser.xmlParser()).text().trim()
@@ -386,6 +587,7 @@ class FxlDocumentEngine(
         runCatching { djvuPfd?.close() }
         runCatching { ownedTempFile?.delete() }
         fitzDoc = null
+        svgDocument = null
         djvuLibre = null
         djvuPfd = null
         ownedTempFile = null

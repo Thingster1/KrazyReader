@@ -3,6 +3,7 @@ package krazy.books.reader.services.sync
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Base64
 import krazy.books.reader.data.db.BookEntity
 import krazy.books.reader.data.db.BookmarkEntity
 import krazy.books.reader.model.Locator
@@ -11,6 +12,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Headers
+import okhttp3.MultipartBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,7 +27,9 @@ import java.util.concurrent.TimeUnit
 enum class CloudProvider(val label: String) {
     CUSTOM_SERVER("Custom Server / WebDAV"),
     GOOGLE_DRIVE("Google Drive"),
-    ONEDRIVE("Microsoft OneDrive")
+    ONEDRIVE("Microsoft OneDrive"),
+    ONENOTE("Microsoft OneNote"),
+    SUPABASE("Supabase")
 }
 
 data class KoReaderSyncPayload(
@@ -119,7 +126,8 @@ object CloudSyncManager {
         endpointOrFolder: String,
         bearerToken: String,
         books: List<BookEntity>,
-        bookmarks: List<BookmarkEntity>
+        bookmarks: List<BookmarkEntity>,
+        supabaseApiKey: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val notionNotesMd = buildString {
@@ -164,26 +172,91 @@ object CloudSyncManager {
                 append(" }")
             }
 
-            val targetUrl = when (provider) {
-                CloudProvider.CUSTOM_SERVER -> endpointOrFolder.trimEnd('/') + "/krazy_reader_sync.json"
-                CloudProvider.GOOGLE_DRIVE -> "https://www.googleapis.com/upload/drive/v3/files?uploadType=media"
-                CloudProvider.ONEDRIVE -> "https://graph.microsoft.com/v1.0/me/drive/root:/KrazyReader/krazy_reader_sync.json:/content"
+            val targetUrl: String
+            val method: String
+            val body: okhttp3.RequestBody
+            val reqHeaders = Headers.Builder()
+            when (provider) {
+                CloudProvider.CUSTOM_SERVER -> {
+                    targetUrl = endpointOrFolder.trimEnd('/') + "/krazy_reader_sync.json"
+                    method = "PUT"
+                    body = payload.toRequestBody("application/json".toMediaType())
+                }
+                CloudProvider.GOOGLE_DRIVE -> {
+                    targetUrl = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart"
+                    method = "POST"
+                    body = MultipartBody.Builder("krazyReaderSyncBoundary")
+                        .setType("multipart/related".toMediaType())
+                        .addPart(
+                            Headers.Builder().add("Content-Type", "application/json; charset=UTF-8").build(),
+                            """{"name":"krazy_reader_sync.json","mimeType":"application/json"}"""
+                                .toRequestBody("application/json; charset=UTF-8".toMediaType())
+                        )
+                        .addPart(
+                            Headers.Builder().add("Content-Type", "application/json; charset=UTF-8").build(),
+                            payload.toRequestBody("application/json; charset=UTF-8".toMediaType())
+                        )
+                        .build()
+                }
+                CloudProvider.ONEDRIVE -> {
+                    targetUrl = "https://graph.microsoft.com/v1.0/me/drive/root:/KrazyReader/krazy_reader_sync.json:/content"
+                    method = "PUT"
+                    body = payload.toRequestBody("application/json".toMediaType())
+                }
+                CloudProvider.ONENOTE -> {
+                    targetUrl = "https://graph.microsoft.com/v1.0/me/onenote/pages"
+                    method = "POST"
+                    body = oneNoteHtml.toRequestBody("text/html".toMediaType())
+                }
+                CloudProvider.SUPABASE -> {
+                    val baseUrl = endpointOrFolder.trimEnd('/')
+                    val tableUrl = if (baseUrl.endsWith("/rest/v1/reader_sync")) {
+                        baseUrl
+                    } else {
+                        "$baseUrl/rest/v1/reader_sync"
+                    }
+                    val userId = supabaseUserId(bearerToken)
+                    require(supabaseApiKey.isNotBlank()) { "Enter the Supabase anon key." }
+                    targetUrl = "$tableUrl?on_conflict=user_id"
+                    method = "POST"
+                    body = """{"user_id":${json.encodeToString(userId)},"exported_at":${System.currentTimeMillis()},"payload":$payload}"""
+                        .toRequestBody("application/json".toMediaType())
+                    reqHeaders.add("apikey", supabaseApiKey)
+                    reqHeaders.add("Prefer", "resolution=merge-duplicates,return=minimal")
+                }
             }
-
+            if (bearerToken.isNotBlank()) reqHeaders.add("Authorization", "Bearer $bearerToken")
             val req = Request.Builder()
                 .url(targetUrl)
-                .put(payload.toRequestBody("application/json".toMediaType()))
-                .apply {
-                    if (bearerToken.isNotBlank()) header("Authorization", "Bearer $bearerToken")
-                }
+                .headers(reqHeaders.build())
+                .method(method, body)
                 .build()
 
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("${provider.label} returned HTTP ${resp.code}")
-                val extra = if (provider == CloudProvider.ONEDRIVE) " (Notion, OneNote & KOReader bundle)" else ""
+                val extra = when (provider) {
+                    CloudProvider.ONEDRIVE -> " (Notion, OneNote & KOReader bundle)"
+                    CloudProvider.ONENOTE -> " (notes page)"
+                    else -> ""
+                }
                 "Synced ${books.size} books and ${bookmarks.size} notes to ${provider.label}$extra"
             }
         }
+    }
+
+    private fun supabaseUserId(accessToken: String): String {
+        val payload = accessToken.split('.').getOrNull(1)
+            ?: error("Enter a Supabase user access token.")
+        val decoded = runCatching {
+            Base64.decode(
+                payload,
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+            ).toString(Charsets.UTF_8)
+        }.getOrElse { throw IllegalArgumentException("Supabase access token is not a valid JWT.", it) }
+        return runCatching {
+            Json.parseToJsonElement(decoded).jsonObject["sub"]?.jsonPrimitive?.content
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull() ?: error("Supabase access token is missing its user ID.")
     }
 
     data class NoteStyleMeta(

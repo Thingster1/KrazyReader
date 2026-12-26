@@ -95,7 +95,6 @@ import krazy.books.reader.services.crash.CrashLogLevel
 import krazy.books.reader.services.crash.CrashReporter
 import krazy.books.reader.services.dictionary.DictionaryDefinition
 import krazy.books.reader.services.permissions.AppPermissions
-import krazy.books.reader.services.sync.BrowserBridge
 import krazy.books.reader.ui.companion.CompanionOverlay
 import krazy.books.reader.ui.companion.CompanionTab
 import krazy.books.reader.ui.components.CrashReportDialog
@@ -278,6 +277,7 @@ class ReaderActivity : FragmentActivity() {
             var selectedTextPopup by remember { mutableStateOf<String?>(null) }
             var selectionRect by remember { mutableStateOf<RectF?>(null) }
             var readerWidthPx by remember { mutableStateOf(0) }
+            var readerHeightPx by remember { mutableStateOf(0) }
             val density = LocalDensity.current
             var dictLookupQuery by remember { mutableStateOf("") }
             var dictResultsPopup by remember { mutableStateOf<List<DictionaryDefinition>?>(null) }
@@ -325,7 +325,10 @@ class ReaderActivity : FragmentActivity() {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .onGloballyPositioned { readerWidthPx = it.size.width }
+                            .onGloballyPositioned {
+                                readerWidthPx = it.size.width
+                                readerHeightPx = it.size.height
+                            }
                     ) {
                         when {
                             isLoading -> {
@@ -510,8 +513,19 @@ class ReaderActivity : FragmentActivity() {
                                             selectionRect = rect
                                         },
                                         onExternalLink = { url ->
-                                            val launched = BrowserBridge.openExternalUrl(this@ReaderActivity, url)
-                                            if (!launched) inAppNotice = "Blocked unsafe link scheme."
+                                            val safeUri = runCatching { Uri.parse(url.trim()) }.getOrNull()
+                                                ?.takeIf {
+                                                    it.scheme?.lowercase() == "http" ||
+                                                        it.scheme?.lowercase() == "https"
+                                                }
+                                            if (safeUri != null) {
+                                                startActivity(
+                                                    Intent(this@ReaderActivity, LibraryActivity::class.java)
+                                                        .putExtra(LibraryActivity.EXTRA_BROWSER_URL, safeUri.toString())
+                                                )
+                                            } else {
+                                                inAppNotice = "Blocked unsafe link scheme."
+                                            }
                                         }
                                     )
                                     is FxlViewerHost -> FxlViewerSurface(
@@ -526,7 +540,27 @@ class ReaderActivity : FragmentActivity() {
                                         toolbarSettings = toolbarSettings,
                                         onTapLeft = onPrev,
                                         onTapCenter = onToggleToolbars,
-                                        onTapRight = onNext
+                                        onTapRight = onNext,
+                                        onSelectionChanged = { txt ->
+                                            selectedTextPopup = txt.takeIf { it.isNotBlank() }
+                                            if (txt.isBlank()) selectionRect = null
+                                        },
+                                        onSelectionRectChanged = { rect -> selectionRect = rect },
+                                        onExternalLink = { url ->
+                                            val safeUri = runCatching { Uri.parse(url.trim()) }.getOrNull()
+                                                ?.takeIf {
+                                                    it.scheme?.lowercase() == "http" ||
+                                                        it.scheme?.lowercase() == "https"
+                                                }
+                                            if (safeUri != null) {
+                                                startActivity(
+                                                    Intent(this@ReaderActivity, LibraryActivity::class.java)
+                                                        .putExtra(LibraryActivity.EXTRA_BROWSER_URL, safeUri.toString())
+                                                )
+                                            } else {
+                                                inAppNotice = "Blocked unsafe link scheme."
+                                            }
+                                        }
                                     )
                                     is AudioViewerHost -> AudioViewerSurface(
                                         host = active,
@@ -605,13 +639,23 @@ class ReaderActivity : FragmentActivity() {
                                                         with(density) { 84.dp.roundToPx() }
                                                     )
                                                 } else {
-                                                    val containerDp = with(density) { readerWidthPx.toDp().value }
-                                                    val xDp = (rect.centerX() - menuWidthDp / 2f)
-                                                        .coerceIn(8f, (containerDp - menuWidthDp - 8f).coerceAtLeast(8f))
-                                                    val yDp = (rect.top - 72f).coerceAtLeast(8f)
+                                                    val marginPx = with(density) { 8.dp.toPx() }
+                                                    val menuWidthPx = with(density) { menuWidthDp.dp.toPx() }
+                                                    val menuHeightPx = with(density) { 112.dp.toPx() }
+                                                    val xPx = (rect.centerX() - menuWidthPx / 2f)
+                                                        .coerceIn(marginPx, (readerWidthPx - menuWidthPx - marginPx).coerceAtLeast(marginPx))
+                                                    val proposedY = if (rect.top - menuHeightPx - marginPx >= marginPx) {
+                                                        rect.top - menuHeightPx - marginPx
+                                                    } else {
+                                                        rect.bottom + marginPx
+                                                    }
+                                                    val yPx = proposedY.coerceIn(
+                                                        marginPx,
+                                                        (readerHeightPx - menuHeightPx - marginPx).coerceAtLeast(marginPx)
+                                                    )
                                                     IntOffset(
-                                                        with(density) { xDp.dp.roundToPx() },
-                                                        with(density) { yDp.dp.roundToPx() }
+                                                        xPx.toInt(),
+                                                        yPx.toInt()
                                                     )
                                                 }
                                             }

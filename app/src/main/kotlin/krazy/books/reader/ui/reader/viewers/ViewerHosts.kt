@@ -2,6 +2,7 @@ package krazy.books.reader.ui.reader.viewers
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.RectF
 import android.net.Uri
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.comic.ComicArchiveReader
@@ -566,6 +567,12 @@ class FxlViewerHost(
     override suspend fun selectedText(): String? {
         return engine?.extractPageText(_locator.value.pageIndex)?.takeIf { it.isNotBlank() }
     }
+
+    suspend fun selectTextAt(normalizedX: Float, normalizedY: Float): FxlDocumentEngine.PdfSelection? =
+        engine?.selectTextAt(_locator.value.pageIndex, normalizedX, normalizedY)
+
+    suspend fun linkAt(normalizedX: Float, normalizedY: Float): String? =
+        engine?.linkAt(_locator.value.pageIndex, normalizedX, normalizedY)
 
     override fun release() {
         clearCurlSnapshot()

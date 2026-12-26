@@ -15,6 +15,9 @@ import krazy.books.reader.model.BookFormat
 import krazy.books.reader.model.FormatSniffer
 import krazy.books.reader.services.permissions.AppPermissions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -95,15 +98,21 @@ class LibraryScanner(
         scanFolders(folders)
     }
 
-    suspend fun scanFolders(folderUris: List<String>): ScanSummary = withContext(Dispatchers.IO) {
+    suspend fun scanFolders(folderUris: List<String>): ScanSummary = withContext(SCAN_DISPATCHER) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-        var added = 0
-        for (folderStr in folderUris) {
-            try {
-                added += scanSingleFolder(folderStr)
-            } catch (t: Throwable) {
-                if (t is kotlinx.coroutines.CancellationException) throw t
+        val added = coroutineScope {
+            folderUris.map { folderStr ->
+                async(SCAN_DISPATCHER) {
+                    try {
+                        scanSingleFolder(folderStr)
+                    } catch (t: Throwable) {
+                        if (t is kotlinx.coroutines.CancellationException) throw t
+                        0
+                    }
+                }
             }
+                .awaitAll()
+                .sum()
         }
 
         if (added > 0) {
@@ -372,6 +381,7 @@ class LibraryScanner(
     }
 
     private companion object {
+        val SCAN_DISPATCHER = Dispatchers.IO.limitedParallelism(4)
         const val MAX_WALK_ENTRIES = 200_000
     }
 }

@@ -44,9 +44,17 @@
 
         <activity
             android:name=".ui.library.LibraryActivity"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/library_title"
-            android:theme="@style/Theme.KrazyReader" />
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.KrazyReader">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="krazyreader" android:host="oauth" />
+            </intent-filter>
+        </activity>
 
         <activity
             android:name=".ui.reader.ReaderActivity"

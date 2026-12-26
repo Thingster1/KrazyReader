@@ -619,7 +619,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun ensureKrazyReaderFolderAndScan() {
         viewModelScope.launch {
-            val folder = StorageVolumeEnumerator.defaultKrazyReaderFolder(app)
+            val folder = withContext(Dispatchers.IO) {
+                StorageVolumeEnumerator.defaultKrazyReaderFolder(app)
+            }
             if (folder != null) {
                 withContext(Dispatchers.IO) {
                     if (!folder.exists()) folder.mkdirs()
@@ -718,10 +720,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun downloadRemoteBook(url: String) {
         viewModelScope.launch {
             val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "remote_book.epub" }
-            val folder = StorageVolumeEnumerator.defaultKrazyReaderFolder(app)
-                ?.apply { mkdirs() }
-                ?.takeIf { it.exists() && it.canWrite() }
-                ?: File(app.filesDir, "remote").apply { mkdirs() }
+            val folder = withContext(Dispatchers.IO) {
+                StorageVolumeEnumerator.defaultDownloadsFolder(app)
+                    ?.apply { mkdirs() }
+                    ?.takeIf { it.exists() && it.canWrite() }
+                    ?: File(app.filesDir, "remote").apply { mkdirs() }
+            }
             val dest = File(folder, fileName)
             _statusMessage.value = "Downloading $fileName..."
             val res = CloudSyncManager.downloadWithResume(url, dest)
@@ -733,17 +737,22 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun syncCloud(provider: CloudProvider, endpoint: String, token: String) {
+    fun syncCloud(provider: CloudProvider, endpoint: String, token: String, supabaseApiKey: String) {
         viewModelScope.launch {
             val res = CloudSyncManager.syncReadingData(
                 provider = provider,
                 endpointOrFolder = endpoint,
                 bearerToken = token,
                 books = allBooks.value,
-                bookmarks = allBookmarks.value
+                bookmarks = allBookmarks.value,
+                supabaseApiKey = supabaseApiKey
             )
             _statusMessage.value = res.getOrElse { "Sync failed: ${it.message}" }
         }
+    }
+
+    fun setStatusMessage(message: String) {
+        _statusMessage.value = message
     }
 
     fun importKoReaderSdr(book: BookEntity, sdrUri: Uri) {

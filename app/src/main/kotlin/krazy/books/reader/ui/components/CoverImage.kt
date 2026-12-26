@@ -39,8 +39,11 @@ fun CoverImage(
     coverPath: String = ""
 ) {
     val context = LocalContext.current
+    val imageCacheKey = cacheKey.ifBlank { "$uriString#$coverPath" }
     val request = ImageRequest.Builder(context)
         .data(BookCoverRequest(uriString, format, cacheKey, coverPath))
+        .memoryCacheKey(imageCacheKey)
+        .diskCacheKey(imageCacheKey)
         .size(240, 360)
         .build()
 
