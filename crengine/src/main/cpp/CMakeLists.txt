@@ -126,6 +126,11 @@ function(krazy_add_autotools_external name source_dir lib_name)
     set(binary_dir "${CMAKE_BINARY_DIR}/external/${name}")
     set(cflags "-O2 -fPIC")
     set(make_path "${KRAZY_NDK_ROOT}/prebuilt/linux-x86_64/bin")
+    foreach(generated_file aclocal.m4 Makefile.in configure config.h.in)
+        if(EXISTS "${source_dir}/${generated_file}")
+            file(TOUCH "${source_dir}/${generated_file}")
+        endif()
+    endforeach()
     ExternalProject_Add(${name}
         SOURCE_DIR "${source_dir}"
         BINARY_DIR "${binary_dir}"
