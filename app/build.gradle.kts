@@ -169,7 +169,6 @@ dependencies {
   implementation(libs.retrofit)
 
   // Ebook reader, native engines, archive, media, security, markdown & color extraction libraries
-  implementation(files("libs/libmobi-android.aar"))
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.session)
   implementation(libs.androidx.media3.ui)
