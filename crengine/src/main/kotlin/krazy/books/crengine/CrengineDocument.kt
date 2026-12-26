@@ -51,6 +51,9 @@ class CrengineDocument(
 
     private var handle: Long = 0L
     private var lastLayoutKey: CrengineLayoutKey? = null
+    private var lastBackgroundImagePath: String? = null
+    private var backgroundImageInitialized = false
+    private val registeredFonts = mutableSetOf<String>()
 
     /** Reusable render bitmap to avoid reallocation on every page turn. */
     private var renderBitmap: Bitmap? = null
@@ -110,6 +113,8 @@ class CrengineDocument(
         pageCount = 0
         currentPage = 0
         lastLayoutKey = null
+        lastBackgroundImagePath = null
+        backgroundImageInitialized = false
         val tocTitles = CrengineNative.nativeGetTocTitles(nativeHandle).toList()
         val tocPages = CrengineNative.nativeGetTocPages(nativeHandle).toList()
         val tocLevels = CrengineNative.nativeGetTocLevels(nativeHandle).toList()
@@ -180,6 +185,25 @@ class CrengineDocument(
         }
         currentPage = CrengineNative.nativeCurrentPage(nativeHandle).coerceIn(0, pageCount - 1)
         pageCount
+    }
+
+    fun registerFont(path: String): Boolean = onEngine {
+        if (path.isBlank()) return@onEngine false
+        if (path in registeredFonts) return@onEngine true
+        CrengineLog.ensureNativeLogConfigured()
+        val registered = CrengineNative.nativeRegisterFont(path)
+        if (registered) registeredFonts += path
+        else CrengineLog.warn("CrengineDocument", "Failed to register font path=$path")
+        registered
+    }
+
+    fun setBackgroundImage(path: String?) = onEngine {
+        if (handle == 0L) return@onEngine
+        val normalizedPath = path?.takeIf { it.isNotBlank() }
+        if (backgroundImageInitialized && normalizedPath == lastBackgroundImagePath) return@onEngine
+        CrengineNative.nativeSetBackgroundImage(handle, normalizedPath)
+        lastBackgroundImagePath = normalizedPath
+        backgroundImageInitialized = true
     }
 
     fun readToc(): CrengineTocInfo = onEngine {

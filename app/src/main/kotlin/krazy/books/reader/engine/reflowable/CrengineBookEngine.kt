@@ -2,9 +2,9 @@ package krazy.books.reader.engine.reflowable
 
 import android.content.Context
 import android.net.Uri
+import krazy.books.crengine.CrengineLog
 import krazy.books.crengine.CrengineDocument
 import krazy.books.crengine.CrengineLayoutKey
-import krazy.books.crengine.CrengineNative
 import krazy.books.crengine.RenderedCrenginePage
 import krazy.books.reader.engine.common.MemoryManager
 import krazy.books.reader.model.BookFormat
@@ -12,13 +12,16 @@ import krazy.books.reader.model.BookMetadata
 import krazy.books.reader.model.HyphenationMode
 import krazy.books.reader.model.Locator
 import krazy.books.reader.model.RflFontFace
+import krazy.books.reader.model.RflDisplayMode
 import krazy.books.reader.model.RflSettings
 import krazy.books.reader.model.TocEntry
 import java.io.Closeable
+import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
 class CrengineBookEngine(
-    context: Context,
+    private val context: Context,
     uri: Uri,
     private val format: BookFormat,
     private val cacheKey: String? = null
@@ -55,6 +58,7 @@ class CrengineBookEngine(
     private var opened: Boolean = false
 
     private val document = CrengineDocument(context, uri, format.extensions.firstOrNull().orEmpty())
+    private val backgroundPathCache = mutableMapOf<String, String?>()
 
     var metadata: BookMetadata = BookMetadata(title = "Book", format = format)
         private set
@@ -157,6 +161,20 @@ class CrengineBookEngine(
         val fg = parseColorInt(resolved.fg)
         val hyphenation = !isFixedLayout && settings.effectiveHyphenationMode() != HyphenationMode.OFF
         val css = if (isFixedLayout) "" else buildCss(settings, resolved.link, hyphenation)
+        val selectedFace = settings.fontFace.effective()
+        val customFontRegistered = selectedFace != RflFontFace.CUSTOM_FOLDER ||
+            (settings.customFontPath.isNotBlank() && document.registerFont(settings.customFontPath))
+        val fontFace = when (selectedFace) {
+            RflFontFace.BOOK_DEFAULT -> ""
+            RflFontFace.LITERATA -> "Literata"
+            RflFontFace.PLUS_JAKARTA -> "Plus Jakarta Sans"
+            RflFontFace.JETBRAINS_MONO -> "JetBrains Mono"
+            RflFontFace.SERIF -> "Noto Serif"
+            RflFontFace.SANS_SERIF -> "Roboto"
+            RflFontFace.MONOSPACE -> "Droid Sans Mono"
+            RflFontFace.CUSTOM_FOLDER ->
+                if (customFontRegistered) settings.customFontFamily.ifBlank { "Noto Serif" } else "Noto Serif"
+        }
         val total = document.applyLayout(
             CrengineLayoutKey(
                 width = width,
@@ -167,21 +185,21 @@ class CrengineBookEngine(
                 marginRight = marginRight,
                 marginTop = marginTop,
                 marginBottom = marginBottom,
-                fontFace = if (isFixedLayout) "" else mapFontFace(settings.fontFace.effective()),
+                fontFace = if (isFixedLayout) "" else fontFace,
                 customFontPath = settings.customFontPath,
                 textColor = fg,
                 backgroundColor = bg,
                 css = css,
-                viewMode = if (isFixedLayout) 0 else 1,
-                visiblePageCount = if (isFixedLayout) 1 else settings.columns.coerceIn(1, 2),
+                viewMode = if (isFixedLayout || settings.displayMode == RflDisplayMode.SCROLL) 0 else 1,
+                visiblePageCount = if (isFixedLayout || settings.displayMode == RflDisplayMode.SCROLL) {
+                    1
+                } else {
+                    settings.columns.coerceIn(1, 2)
+                },
                 hyphenation = hyphenation
             )
         )
-        // Apply background image natively to CREngine so page turns show the image, not solid color.
-        val bgPath = backgroundImagePath
-        if (bgPath != null && bgPath.isNotBlank()) {
-            CrengineNative.nativeSetBackgroundImage(document.nativeHandle, bgPath)
-        }
+        document.setBackgroundImage(resolveBackgroundImagePath(backgroundImagePath))
         return total
     }
 
@@ -207,11 +225,43 @@ class CrengineBookEngine(
             "a{color:$linkColor;}"
     }
 
-    private fun mapFontFace(face: RflFontFace): String = when (face) {
-        RflFontFace.SERIF, RflFontFace.LITERATA -> "Noto Serif"
-        RflFontFace.SANS_SERIF, RflFontFace.PLUS_JAKARTA -> "Roboto"
-        RflFontFace.MONOSPACE, RflFontFace.JETBRAINS_MONO -> "Droid Sans Mono"
-        else -> ""
+    private fun resolveBackgroundImagePath(uriValue: String?): String? {
+        val value = uriValue?.takeIf { it.isNotBlank() } ?: return null
+        return backgroundPathCache.getOrPut(value) {
+            val uri = Uri.parse(value)
+            when (uri.scheme?.lowercase()) {
+                null -> File(value).takeIf { it.isFile }?.absolutePath
+                "file" -> uri.path?.let(::File)?.takeIf { it.isFile }?.absolutePath
+                "content" -> {
+                    val extension = uri.lastPathSegment?.substringAfterLast('.', "")
+                        ?.takeIf { it.isNotBlank() }?.let { ".$it" } ?: ".img"
+                    val directory = File(context.cacheDir, "crengine-wallpapers").apply { mkdirs() }
+                    val target = File(directory, "${value.hashCode().toUInt().toString(16)}$extension")
+                    if (!target.isFile || target.length() == 0L) {
+                        val temporary = File(directory, "${target.name}.tmp")
+                        val input = context.contentResolver.openInputStream(uri)
+                        if (input == null) {
+                            CrengineLog.warn("CrengineBookEngine", "Cannot read wallpaper URI=$value")
+                            return@getOrPut null
+                        }
+                        input.use { source ->
+                            FileOutputStream(temporary).use { output -> source.copyTo(output) }
+                        }
+                        if (target.exists()) target.delete()
+                        if (!temporary.renameTo(target)) {
+                            temporary.delete()
+                            CrengineLog.warn("CrengineBookEngine", "Cannot cache wallpaper URI=$value")
+                            return@getOrPut null
+                        }
+                    }
+                    target.absolutePath
+                }
+                else -> {
+                    CrengineLog.warn("CrengineBookEngine", "Unsupported native wallpaper URI=$value")
+                    null
+                }
+            }
+        }
     }
 
     private fun parseColorInt(cssColor: String): Int = runCatching {

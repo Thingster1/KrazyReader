@@ -597,13 +597,16 @@ private fun RflSliderRow(
     useBookValue: Boolean,
     onUseBookValueChange: (Boolean) -> Unit
 ) {
+    var sliderValue by remember(setting, useBookValue) {
+        mutableStateOf(setting.effective().coerceIn(range.start, range.endInclusive))
+    }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "$label: ${String.format(Locale.US, "%.2f", setting.effective())} $unit",
+                "$label: ${String.format(Locale.US, "%.2f", sliderValue)} $unit",
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f)
             )
@@ -619,10 +622,11 @@ private fun RflSliderRow(
             )
         }
         Slider(
-            value = setting.effective().coerceIn(range.start, range.endInclusive),
-            onValueChange = onValueChange,
+            value = sliderValue,
+            onValueChange = { sliderValue = it },
             valueRange = range,
-            enabled = !useBookValue
+            enabled = !useBookValue,
+            onValueChangeFinished = { onValueChange(sliderValue) }
         )
     }
 }

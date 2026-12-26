@@ -3,7 +3,6 @@ package krazy.books.reader.ui.reader.viewers
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
-import krazy.books.reader.KrazyApplication
 import krazy.books.reader.data.preferences.SettingsRepository
 import krazy.books.reader.engine.comic.ComicArchiveReader
 import krazy.books.reader.engine.common.MemoryManager
@@ -334,10 +333,6 @@ class ReflowableViewerHost(
             clearCurlSnapshot()
             return@withLock false
         }
-        // Override TTS position on manual page turn so narration resumes from the navigated page
-        KrazyApplication.instance?.let {
-            AudioPlayerController.onManualPageNavigated?.invoke()
-        }
         val current = _chapterPage.value.pageIndex
         val total = eng.pageCount.coerceAtLeast(1)
         if (current + 1 >= total) {
@@ -362,9 +357,6 @@ class ReflowableViewerHost(
             clearCurlSnapshot()
             return@withLock false
         }
-        KrazyApplication.instance?.let {
-            AudioPlayerController.onManualPageNavigated?.invoke()
-        }
         val current = _chapterPage.value.pageIndex
         if (current <= 0) {
             clearCurlSnapshot()
@@ -385,9 +377,6 @@ class ReflowableViewerHost(
     override suspend fun goTo(locator: Locator) = turnMutex.withLock {
         clearCurlSnapshot()
         val eng = engine ?: return@withLock
-        KrazyApplication.instance?.let {
-            AudioPlayerController.onManualPageNavigated?.invoke()
-        }
         if (pendingLocator != null && eng.pageCount <= 1) {
             pendingLocator = locator
             return@withLock
@@ -419,7 +408,9 @@ class ReflowableViewerHost(
         val pageBg = settingsRepo.readerPageBackground.value
         val bgImagePath = when {
             pageBg.wallpaperMode == RflWallpaperMode.DIRECT && pageBg.wallpaperCustomUri.isNotBlank() ->
-                pageBg.wallpaperCustomUri.removePrefix("file://")
+                pageBg.wallpaperCustomUri
+            pageBg.backgroundType == krazy.books.reader.model.RflBackgroundType.IMAGE &&
+                pageBg.backgroundImageUri.isNotBlank() -> pageBg.backgroundImageUri
             else -> null
         }
         val requestedPage = _chapterPage.value.pageIndex
