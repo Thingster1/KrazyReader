@@ -27,10 +27,27 @@ data class CrengineLayoutKey(
     val textColor: Int,
     val backgroundColor: Int,
     val css: String,
+    val paginationCss: String = css,
     val viewMode: Int,
     val visiblePageCount: Int,
     val hyphenation: Boolean
-)
+) {
+    fun hasSamePaginationAs(other: CrengineLayoutKey): Boolean =
+        width == other.width &&
+            height == other.height &&
+            fontSizePx == other.fontSizePx &&
+            lineHeightPct == other.lineHeightPct &&
+            marginLeft == other.marginLeft &&
+            marginRight == other.marginRight &&
+            marginTop == other.marginTop &&
+            marginBottom == other.marginBottom &&
+            fontFace == other.fontFace &&
+            customFontPath == other.customFontPath &&
+            paginationCss == other.paginationCss &&
+            viewMode == other.viewMode &&
+            visiblePageCount == other.visiblePageCount &&
+            hyphenation == other.hyphenation
+}
 
 enum class CrengineCacheResult {
     DONE,

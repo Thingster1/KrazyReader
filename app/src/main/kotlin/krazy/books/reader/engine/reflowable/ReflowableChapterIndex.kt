@@ -66,6 +66,10 @@ class ReflowableChapterIndex {
         _isMeasuring.value = true
     }
 
+    fun cancelLayout() {
+        _isMeasuring.value = false
+    }
+
     fun updateFromToc(tocEntries: List<TocEntry>, totalPages: Int) {
         val safeTotal = totalPages.coerceAtLeast(1)
         val entries = buildReflowableTocEntries(tocEntries, safeTotal)

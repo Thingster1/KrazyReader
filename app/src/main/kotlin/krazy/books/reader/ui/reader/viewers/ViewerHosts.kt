@@ -223,6 +223,7 @@ class ReflowableViewerHost(
     private val turnMutex = Mutex()
     private var pageVersion: Int = 0
     private var pendingLocator: Locator? = null
+    private var chapterIndexLayoutVersion = -1
 
     @Volatile
     var lastSelectedText: String = ""
@@ -239,7 +240,6 @@ class ReflowableViewerHost(
     val measuredTocFlow: StateFlow<List<MeasuredTocEntry>> = chapterIndex.measuredTocFlow
 
     override suspend fun open(uri: Uri, locator: Locator?) {
-        chapterIndex.beginLayout()
         val eng = CrengineBookEngine.acquire(context, uri, format)
         val (meta, tocList) = eng.open()
         engine = eng
@@ -248,6 +248,7 @@ class ReflowableViewerHost(
         // Register CREngine native handle for explicit eviction on close/switch
         memory.registerNativeDocument(eng.nativeHandle, uri.toString(), format.name)
         pendingLocator = locator
+        chapterIndexLayoutVersion = -1
         _metadata.value = meta
         _toc.value = tocList
         val initialPage = (locator?.pageIndex ?: 0).coerceAtLeast(0)
@@ -271,7 +272,6 @@ class ReflowableViewerHost(
 
     override fun applySettings() {
         super.applySettings()
-        chapterIndex.beginLayout()
         synchronized(stateLock) {
             pageVersion += 1
             _chapterPage.value = _chapterPage.value.copy(version = pageVersion)
@@ -322,7 +322,6 @@ class ReflowableViewerHost(
                 _metadata.value = _metadata.value.copy(totalPages = safeTotal)
             }
         }
-        chapterIndex.updateFromToc(toc, safeTotal)
     }
 
     private fun needsTurnSnapshot(): Boolean =
@@ -415,17 +414,33 @@ class ReflowableViewerHost(
             else -> null
         }
         val requestedPage = _chapterPage.value.pageIndex
-        val rendered = withContext(Dispatchers.IO) {
-            val total = eng.prepareLayout(width, height, settings, theme, density, bgImagePath)
-            val pending = pendingLocator
-            val target = if (pending != null) {
-                pendingLocator = null
-                CrengineReadingPosition.pageForLocator(pending, total, eng.tocEntries)
-            } else {
-                requestedPage.coerceIn(0, (total - 1).coerceAtLeast(0))
+        val rendered = try {
+            withContext(Dispatchers.IO) {
+                val total = eng.prepareLayout(
+                    width,
+                    height,
+                    settings,
+                    theme,
+                    density,
+                    bgImagePath,
+                    onPaginationLayoutStarted = { chapterIndex.beginLayout() }
+                )
+                if (eng.layoutVersion != chapterIndexLayoutVersion) {
+                    chapterIndex.updateFromToc(eng.tocEntries, total)
+                    chapterIndexLayoutVersion = eng.layoutVersion
+                }
+                val pending = pendingLocator
+                val target = if (pending != null) {
+                    pendingLocator = null
+                    CrengineReadingPosition.pageForLocator(pending, total, eng.tocEntries)
+                } else {
+                    requestedPage.coerceIn(0, (total - 1).coerceAtLeast(0))
+                }
+                if (eng.currentPage != target) eng.goToPage(target)
+                eng.renderPage(requestedPage, width, height, settings, theme, density)
             }
-            if (eng.currentPage != target) eng.goToPage(target)
-            eng.renderPage(requestedPage, width, height, settings, theme, density)
+        } finally {
+            if (chapterIndex.isMeasuring.value) chapterIndex.cancelLayout()
         } ?: return@withLock null
         val updatedToc = eng.tocEntries
         if (updatedToc != _toc.value) _toc.value = updatedToc
@@ -467,7 +482,6 @@ class ReflowableViewerHost(
 
     override fun trimMemory(level: Int) {
         clearCurlSnapshot()
-        chapterIndex.beginLayout()
         memory.trimMemory(level)
     }
 

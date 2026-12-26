@@ -19,6 +19,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import java.util.Locale
 
@@ -262,7 +264,8 @@ class AudioPlaybackService : MediaSessionService() {
             context = this,
             exoPlayer = exo,
             ttsQueuePlayer = ttsPlayer,
-            session = mediaSession!!
+            session = mediaSession!!,
+            mediaSourceFactory = mediaSourceFactory
         )
     }
 
@@ -284,6 +287,7 @@ object AudioPlayerController {
     private var exoPlayer: ExoPlayer? = null
     private var ttsQueuePlayer: TtsQueuePlayer? = null
     private var mediaSession: MediaSession? = null
+    private var mediaSourceFactory: MediaSource.Factory? = null
     private var appContext: Context? = null
     private var progressTicker: Job? = null
 
@@ -310,12 +314,14 @@ object AudioPlayerController {
         context: Context,
         exoPlayer: ExoPlayer,
         ttsQueuePlayer: TtsQueuePlayer,
-        session: MediaSession
+        session: MediaSession,
+        mediaSourceFactory: MediaSource.Factory
     ) {
         appContext = context.applicationContext
         this.exoPlayer = exoPlayer
         this.ttsQueuePlayer = ttsQueuePlayer
         this.mediaSession = session
+        this.mediaSourceFactory = mediaSourceFactory
 
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -415,50 +421,64 @@ object AudioPlayerController {
         )
     }
 
-    fun queueM3uPlaylist(
+    suspend fun queueM3uPlaylist(
         context: Context,
         tracks: List<M3uTrack>,
         playlistName: String,
         startIndex: Int = 0
     ) {
         if (tracks.isEmpty()) return
-        appContext = context.applicationContext
-        stopTtsInternal()
-        exoPlayer?.stop()
-        exoPlayer?.clearMediaItems()
-        startAudioService(context)
-        val exo = exoPlayer ?: ExoPlayer.Builder(context.applicationContext).build().also {
-            exoPlayer = it
-        }
-        mediaSession?.player = exo
-
         val clampedStart = startIndex.coerceIn(0, tracks.lastIndex)
-        val mediaItems = tracks.map { track ->
-            MediaItem.Builder()
-                .setUri(Uri.parse(track.uriString))
-                .setMediaMetadata(
-                    MediaMetadata.Builder()
-                        .setTitle(track.title)
-                        .setAlbumTitle(playlistName)
+        val mediaSources = try {
+            withContext(Dispatchers.Default) {
+                val factory = mediaSourceFactory
+                    ?: DefaultMediaSourceFactory(DefaultDataSource.Factory(context.applicationContext))
+                tracks.map { track ->
+                    val item = MediaItem.Builder()
+                        .setUri(Uri.parse(track.uriString))
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(track.title)
+                                .setAlbumTitle(playlistName)
+                                .build()
+                        )
                         .build()
-                )
-                .build()
+                    factory.createMediaSource(item)
+                }
+            }
+        } catch (error: IllegalArgumentException) {
+            _state.value = _state.value.copy(errorMessage = "Invalid playlist track URI: ${error.message}")
+            return
+        } catch (error: IllegalStateException) {
+            _state.value = _state.value.copy(errorMessage = "Cannot create playlist sources: ${error.message}")
+            return
         }
-        exo.setMediaItems(mediaItems, clampedStart, 0L)
-        exo.prepare()
-        exo.playWhenReady = true
+        withContext(Dispatchers.Main.immediate) {
+            appContext = context.applicationContext
+            stopTtsInternal()
+            exoPlayer?.stop()
+            exoPlayer?.clearMediaItems()
+            startAudioService(context)
+            val exo = exoPlayer ?: ExoPlayer.Builder(context.applicationContext).build().also {
+                exoPlayer = it
+            }
+            mediaSession?.player = exo
+            exo.setMediaSources(mediaSources, clampedStart, 0L)
+            exo.prepare()
+            exo.playWhenReady = true
 
-        val activeTrack = tracks[clampedStart]
-        _state.value = _state.value.copy(
-            title = activeTrack.title,
-            author = playlistName,
-            isStreaming = activeTrack.uriString.startsWith("http", ignoreCase = true),
-            isTtsActive = false,
-            errorMessage = null,
-            m3uQueue = tracks,
-            currentM3uIndex = clampedStart,
-            activePlaylistName = playlistName
-        )
+            val activeTrack = tracks[clampedStart]
+            _state.value = _state.value.copy(
+                title = activeTrack.title,
+                author = playlistName,
+                isStreaming = activeTrack.uriString.startsWith("http", ignoreCase = true),
+                isTtsActive = false,
+                errorMessage = null,
+                m3uQueue = tracks,
+                currentM3uIndex = clampedStart,
+                activePlaylistName = playlistName
+            )
+        }
     }
 
     fun jumpToM3uTrack(index: Int) {

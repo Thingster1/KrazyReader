@@ -535,26 +535,28 @@ fun KmcBottomSheet(
                                                     }
                                                 }
                                             } else {
-                                                val audioItems = scannedItems.filter { !it.isPlaylist }
-                                                val startIdx = audioItems.indexOfFirst {
-                                                    it.uriString == media.uriString
-                                                }.coerceAtLeast(0)
-                                                val tracks = audioItems.map { item ->
-                                                    M3uTrack(
-                                                        title = item.title,
-                                                        uriString = item.uriString
-                                                    )
-                                                }
-                                                if (tracks.isNotEmpty()) {
-                                                    AudioPlayerController.queueM3uPlaylist(
-                                                        context = context,
-                                                        tracks = tracks,
-                                                        playlistName = File(
-                                                            media.folderPath.removePrefix("file://")
-                                                        ).name.ifBlank { "Mounted Folder" },
-                                                        startIndex = startIdx
-                                                    )
-                                                    selectedSection = 0
+                                                scope.launch {
+                                                    val audioItems = scannedItems.filter { !it.isPlaylist }
+                                                    val startIdx = audioItems.indexOfFirst {
+                                                        it.uriString == media.uriString
+                                                    }.coerceAtLeast(0)
+                                                    val tracks = audioItems.map { item ->
+                                                        M3uTrack(
+                                                            title = item.title,
+                                                            uriString = item.uriString
+                                                        )
+                                                    }
+                                                    if (tracks.isNotEmpty()) {
+                                                        AudioPlayerController.queueM3uPlaylist(
+                                                            context = context,
+                                                            tracks = tracks,
+                                                            playlistName = File(
+                                                                media.folderPath.removePrefix("file://")
+                                                            ).name.ifBlank { "Mounted Folder" },
+                                                            startIndex = startIdx
+                                                        )
+                                                        selectedSection = 0
+                                                    }
                                                 }
                                             }
                                         }

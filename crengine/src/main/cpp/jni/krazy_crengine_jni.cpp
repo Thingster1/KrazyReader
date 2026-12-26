@@ -496,6 +496,18 @@ Java_krazy_books_crengine_CrengineNative_nativeApplySettings(
 }
 
 JNIEXPORT void JNICALL
+Java_krazy_books_crengine_CrengineNative_nativeSetColors(
+        JNIEnv*, jobject, jlong handle, jint textColor, jint backgroundColor) {
+    LVDocView* view = toView(handle);
+    if (!view || !view->isDocumentOpened()) {
+        jniLog(ANDROID_LOG_WARN, "WARN", "nativeSetColors invalid handle=%lld", static_cast<long long>(handle));
+        return;
+    }
+    view->setTextColor(static_cast<lUInt32>(textColor) & 0xFFFFFFu);
+    view->setBackgroundColor(static_cast<lUInt32>(backgroundColor) & 0xFFFFFFu);
+}
+
+JNIEXPORT void JNICALL
 Java_krazy_books_crengine_CrengineNative_nativeSetStyleSheet(
         JNIEnv* env, jobject, jlong handle, jstring css) {
     LVDocView* view = toView(handle);

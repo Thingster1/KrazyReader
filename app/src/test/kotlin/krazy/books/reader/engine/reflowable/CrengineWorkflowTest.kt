@@ -2,6 +2,7 @@ package krazy.books.reader.engine.reflowable
 
 import krazy.books.crengine.CrengineCachePolicy
 import krazy.books.crengine.CrengineCacheResult
+import krazy.books.crengine.CrengineLayoutKey
 import krazy.books.crengine.CrengineReadingMath
 import krazy.books.reader.model.Locator
 import krazy.books.reader.model.TocEntry
@@ -26,6 +27,37 @@ private fun tocEntry(index: Int, page: Int, title: String = "Chapter ${index + 1
     )
 
 class CrengineWorkflowTest {
+
+    @Test
+    fun visualOnlyLayoutChangesDoNotInvalidatePagination() {
+        val original = CrengineLayoutKey(
+            width = 400,
+            height = 800,
+            fontSizePx = 20,
+            lineHeightPct = 120,
+            marginLeft = 10,
+            marginRight = 10,
+            marginTop = 8,
+            marginBottom = 8,
+            fontFace = "Noto Serif",
+            customFontPath = "",
+            textColor = 0x111111,
+            backgroundColor = 0xFFFFFF,
+            css = "p{margin:1em;}a{color:#111111;}",
+            paginationCss = "p{margin:1em;}",
+            viewMode = 1,
+            visiblePageCount = 1,
+            hyphenation = false
+        )
+        val recolored = original.copy(
+            textColor = 0xEEEEEE,
+            backgroundColor = 0x000000,
+            css = "p{margin:1em;}a{color:#EEEEEE;}"
+        )
+
+        assertTrue(original.hasSamePaginationAs(recolored))
+        assertFalse(original.hasSamePaginationAs(recolored.copy(fontSizePx = 22)))
+    }
 
     @Test
     fun fractionAndRestorePageMapProportionally() {
@@ -130,6 +162,9 @@ class CrengineWorkflowTest {
 
         index.beginLayout()
         assertTrue(index.isMeasuring.value)
+        index.cancelLayout()
+        assertFalse(index.isMeasuring.value)
+        index.beginLayout()
 
         index.updateFromToc(
             tocEntries = listOf(tocEntry(0, 0), tocEntry(1, 4)),

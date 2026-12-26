@@ -30,6 +30,7 @@ object CrengineNative {
         hyphenation: Boolean,
         visiblePageCount: Int
     ): Boolean
+    external fun nativeSetColors(handle: Long, textColor: Int, backgroundColor: Int)
     external fun nativeSetStyleSheet(handle: Long, css: String)
     external fun nativeResize(handle: Long, width: Int, height: Int)
     external fun nativeUpdateCache(handle: Long, timeoutMs: Long): Int

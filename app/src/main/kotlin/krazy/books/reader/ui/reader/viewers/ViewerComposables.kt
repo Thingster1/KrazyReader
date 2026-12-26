@@ -557,7 +557,6 @@ fun ReflowableViewerSurface(
     val chapterPage by host.chapterPage.collectAsState()
     val meta by host.metadataFlow.collectAsState()
     val turnEpoch by host.turnEpoch.collectAsState()
-    val settingsTick by host.settingsTick.collectAsState()
     val curlBitmap by host.curlSnapshot.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -609,7 +608,7 @@ fun ReflowableViewerSurface(
     LaunchedEffect(
         host,
         turnEpoch,
-        settingsTick,
+        chapterPage.version,
         rflSettings,
         readerTheme,
         pageBackground,

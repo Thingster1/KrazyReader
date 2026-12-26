@@ -59,6 +59,7 @@ class CrengineBookEngine(
 
     private val document = CrengineDocument(context, uri, format.extensions.firstOrNull().orEmpty())
     private val backgroundPathCache = mutableMapOf<String, String?>()
+    private var indexedLayoutVersion = -1
 
     var metadata: BookMetadata = BookMetadata(title = "Book", format = format)
         private set
@@ -83,6 +84,8 @@ class CrengineBookEngine(
         get() = document.pageCount.coerceAtLeast(1)
     val currentPage: Int
         get() = document.currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+    val layoutVersion: Int
+        get() = document.layoutVersion
 
     suspend fun open(): Pair<BookMetadata, List<TocEntry>> {
         if (opened) return metadata to tocEntries
@@ -146,7 +149,8 @@ class CrengineBookEngine(
         settings: RflSettings,
         theme: ReflowThemeSpec,
         density: Float,
-        backgroundImagePath: String? = null
+        backgroundImagePath: String? = null,
+        onPaginationLayoutStarted: () -> Unit = {}
     ): Int {
         val safeDensity = density.coerceAtLeast(1f)
         val basePx = 16f * safeDensity
@@ -190,6 +194,7 @@ class CrengineBookEngine(
                 textColor = fg,
                 backgroundColor = bg,
                 css = css,
+                paginationCss = buildCss(settings, null, hyphenation),
                 viewMode = if (isFixedLayout || settings.displayMode == RflDisplayMode.SCROLL) 0 else 1,
                 visiblePageCount = if (isFixedLayout || settings.displayMode == RflDisplayMode.SCROLL) {
                     1
@@ -197,8 +202,23 @@ class CrengineBookEngine(
                     settings.columns.coerceIn(1, 2)
                 },
                 hyphenation = hyphenation
-            )
+            ),
+            onPaginationLayoutStarted = onPaginationLayoutStarted
         )
+        if (document.layoutVersion != indexedLayoutVersion) {
+            val toc = document.readToc()
+            tocEntries = buildCrengineTocEntries(
+                snapshot = CrengineTocSnapshot(
+                    titles = toc.titles.toList(),
+                    pages = toc.pages.toList(),
+                    levels = toc.levels.toList()
+                ),
+                totalPages = total,
+                fallbackTitle = metadata.title
+            )
+            metadata = metadata.copy(totalPages = total)
+            indexedLayoutVersion = document.layoutVersion
+        }
         document.setBackgroundImage(resolveBackgroundImagePath(backgroundImagePath))
         return total
     }
@@ -216,13 +236,13 @@ class CrengineBookEngine(
         }
     }
 
-    private fun buildCss(settings: RflSettings, linkColor: String, hyphenation: Boolean): String {
+    private fun buildCss(settings: RflSettings, linkColor: String?, hyphenation: Boolean): String {
         val spacing = settings.paragraphSpacingEm.effective().coerceIn(0f, 4f)
         val indent = settings.paragraphIndentEm.effective().coerceIn(0f, 6f)
         val hyph = if (hyphenation) "hyphens:auto;" else "hyphens:none;"
         return "html,body{margin:0;padding:0;}body{text-align:justify;$hyph}" +
             "p{margin:${spacing}em 0;text-indent:${indent}em;}" +
-            "a{color:$linkColor;}"
+            (linkColor?.let { "a{color:$it;}" } ?: "")
     }
 
     private fun resolveBackgroundImagePath(uriValue: String?): String? {
