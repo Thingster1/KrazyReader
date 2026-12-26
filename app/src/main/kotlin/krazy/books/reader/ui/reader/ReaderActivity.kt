@@ -432,11 +432,33 @@ class ReaderActivity : FragmentActivity() {
                                         }
                                     }
                                 }
+                                AudioPlayerController.onManualPageNavigated = {
+                                    if (AudioPlayerController.state.value.isTtsActive) {
+                                        lifecycleScope.launch {
+                                            val current = active.currentLocator()
+                                            val queuePos = toc.indexOfFirst {
+                                                it.locator.chapterIndex == current.chapterIndex
+                                            }.coerceAtLeast(0)
+                                            val text = when (active) {
+                                                is ReflowableViewerHost -> active.extractVisibleTtsText()
+                                                is FxlViewerHost ->
+                                                    active.engine?.extractPageText(current.pageIndex).orEmpty()
+                                                else -> ""
+                                            }
+                                            AudioPlayerController.updateTtsChapterContent(
+                                                rawText = text.ifBlank { current.chapterTitle },
+                                                queuePos = queuePos,
+                                                title = current.chapterTitle
+                                            )
+                                        }
+                                    }
+                                }
 
                                 val onPrev = {
                                     lifecycleScope.launch {
                                         if (active.prev()) {
                                             pagesTurnedInSession++
+                                            AudioPlayerController.onManualPageNavigated?.invoke()
                                             persistPosition(active)
                                         }
                                     }
@@ -446,6 +468,7 @@ class ReaderActivity : FragmentActivity() {
                                     lifecycleScope.launch {
                                         if (active.next()) {
                                             pagesTurnedInSession++
+                                            AudioPlayerController.onManualPageNavigated?.invoke()
                                             persistPosition(active)
                                         }
                                     }
@@ -841,6 +864,7 @@ class ReaderActivity : FragmentActivity() {
                                         onSelectEntry = { entry ->
                                             lifecycleScope.launch {
                                                 active.goTo(entry.locator)
+                                                AudioPlayerController.onManualPageNavigated?.invoke()
                                                 persistPosition(active)
                                             }
                                         },
@@ -866,7 +890,10 @@ class ReaderActivity : FragmentActivity() {
                                         initialDictQuery = dictLookupQuery,
                                         initialTab = companionInitialTab,
                                         onNavigateToLocator = { loc ->
-                                            lifecycleScope.launch { active.goTo(loc) }
+                                            lifecycleScope.launch {
+                                                active.goTo(loc)
+                                                AudioPlayerController.onManualPageNavigated?.invoke()
+                                            }
                                         },
                                         onDeleteBookmark = { id ->
                                             lifecycleScope.launch { app.database.companionDao().deleteBookmark(id) }
@@ -1232,8 +1259,9 @@ class ReaderActivity : FragmentActivity() {
         )
         lifecycleScope.launch {
             try {
-                activeHostFlow.value?.release()
+                val oldHost = activeHostFlow.value
                 activeHostFlow.value = null
+                withContext(Dispatchers.IO) { oldHost?.release() }
 
                 val format = withContext(Dispatchers.IO) {
                     FormatSniffer.sniff(contentResolver, uri, explicitMime)
@@ -1434,7 +1462,7 @@ class ReaderActivity : FragmentActivity() {
                     app.database.folderWatcherDao()
                 )
                 reflowTempEpubFile = tempEpub
-                currentHost.release()
+                withContext(Dispatchers.IO) { currentHost.release() }
                 val rflHost = ReflowableViewerHost(this@ReaderActivity, BookFormat.EPUB, app.settingsRepository)
                 updateProcessState("pdf_reflow_opening", BookFormat.EPUB.name)
                 withContext(Dispatchers.IO) { rflHost.open(Uri.fromFile(tempEpub), null) }
@@ -1669,10 +1697,11 @@ class ReaderActivity : FragmentActivity() {
     override fun onDestroy() {
         AudioPlayerController.onTtsChapterSwitchCallback = null
         AudioPlayerController.onTtsPageFinishedCallback = null
+        AudioPlayerController.onManualPageNavigated = null
         activeHostFlow.value?.let { host ->
             persistPosition(host, immediate = true)
             currentBookFlow.value?.id?.let { bId -> recordReadingSessionOnce(bId) }
-            host.release()
+            app.appScope.launch(Dispatchers.IO) { host.release() }
         }
         bookObserverJob?.cancel()
         reflowTempEpubFile?.let { tmp ->

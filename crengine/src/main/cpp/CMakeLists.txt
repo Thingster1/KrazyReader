@@ -24,21 +24,44 @@ if(NOT DEFINED ANDROID_PLATFORM)
     set(ANDROID_PLATFORM android-24)
 endif()
 
-set(KRAZY_NDK_ROOT "/opt/ndk/android-ndk-r29" CACHE PATH "Android NDK root")
+if(NOT DEFINED KRAZY_NDK_ROOT OR KRAZY_NDK_ROOT STREQUAL "" OR
+   NOT EXISTS "${KRAZY_NDK_ROOT}")
+    if(DEFINED CMAKE_ANDROID_NDK)
+        set(KRAZY_NDK_ROOT "${CMAKE_ANDROID_NDK}")
+    elseif(DEFINED ANDROID_NDK)
+        set(KRAZY_NDK_ROOT "${ANDROID_NDK}")
+    elseif(DEFINED CMAKE_TOOLCHAIN_FILE)
+        get_filename_component(_krazy_ndk_root "${CMAKE_TOOLCHAIN_FILE}" DIRECTORY)
+        get_filename_component(_krazy_ndk_root "${_krazy_ndk_root}/../.." ABSOLUTE)
+        set(KRAZY_NDK_ROOT "${_krazy_ndk_root}")
+    else()
+        message(FATAL_ERROR "Could not determine Android NDK root")
+    endif()
+endif()
+set(KRAZY_NDK_ROOT "${KRAZY_NDK_ROOT}" CACHE PATH "Android NDK root" FORCE)
 set(THIRD_PARTY_SRC "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 set(THIRD_PARTY_PREFIX "${CMAKE_BINARY_DIR}/third_party-prefix")
 set(CRENGINE_PREFIX "${CMAKE_BINARY_DIR}/crengine-prefix")
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(KRAZY_AUTOTOOLS_HOST "aarch64-linux-android")
+    set(KRAZY_AUTOTOOLS_COMPILER_TARGET "aarch64-linux-android")
 elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
     set(KRAZY_AUTOTOOLS_HOST "arm-linux-androideabi")
+    set(KRAZY_AUTOTOOLS_COMPILER_TARGET "armv7a-linux-androideabi")
 elseif(ANDROID_ABI STREQUAL "x86_64")
     set(KRAZY_AUTOTOOLS_HOST "x86_64-linux-android")
+    set(KRAZY_AUTOTOOLS_COMPILER_TARGET "x86_64-linux-android")
 elseif(ANDROID_ABI STREQUAL "x86")
     set(KRAZY_AUTOTOOLS_HOST "i686-linux-android")
+    set(KRAZY_AUTOTOOLS_COMPILER_TARGET "i686-linux-android")
 else()
     message(FATAL_ERROR "Unsupported ANDROID_ABI=${ANDROID_ABI}")
+endif()
+if(ANDROID_PLATFORM MATCHES "^android-([0-9]+)$")
+    set(KRAZY_ANDROID_API "${CMAKE_MATCH_1}")
+else()
+    set(KRAZY_ANDROID_API "${CMAKE_SYSTEM_VERSION}")
 endif()
 
 set(KRAZY_MAKE_PROGRAM "${KRAZY_NDK_ROOT}/prebuilt/linux-x86_64/bin/make")
@@ -110,8 +133,31 @@ endfunction()
 function(krazy_add_autotools_external name source_dir lib_name)
     set(prefix "${THIRD_PARTY_PREFIX}")
     set(binary_dir "${CMAKE_BINARY_DIR}/external/${name}")
-    set(cflags "-O2 -fPIC")
+    set(cflags "-O2 -fPIC --target=${KRAZY_AUTOTOOLS_COMPILER_TARGET}${KRAZY_ANDROID_API} --sysroot=${CMAKE_SYSROOT}")
     set(make_path "${KRAZY_NDK_ROOT}/prebuilt/linux-x86_64/bin")
+    foreach(generated_file aclocal.m4 Makefile.in configure config.h.in)
+        if(EXISTS "${source_dir}/${generated_file}")
+            file(TOUCH "${source_dir}/${generated_file}")
+        endif()
+    endforeach()
+    set(build_command
+        ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+        ${KRAZY_MAKE_PROGRAM} -j2
+    )
+    set(install_command
+        ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+        ${KRAZY_MAKE_PROGRAM} install
+    )
+    if(name STREQUAL "fribidi")
+        set(build_command
+            ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+            ${KRAZY_MAKE_PROGRAM} -C lib -j2
+        )
+        set(install_command
+            ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+            ${KRAZY_MAKE_PROGRAM} -C lib install
+        )
+    endif()
     ExternalProject_Add(${name}
         SOURCE_DIR "${source_dir}"
         BINARY_DIR "${binary_dir}"
@@ -129,8 +175,8 @@ function(krazy_add_autotools_external name source_dir lib_name)
                 --enable-static
                 --disable-shared
                 --disable-dependency-tracking
-        BUILD_COMMAND ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH} ${KRAZY_MAKE_PROGRAM} -j2
-        INSTALL_COMMAND ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH} ${KRAZY_MAKE_PROGRAM} install
+        BUILD_COMMAND ${build_command}
+        INSTALL_COMMAND ${install_command}
         BUILD_BYPRODUCTS "${prefix}/lib/${lib_name}"
         UPDATE_COMMAND ""
     )

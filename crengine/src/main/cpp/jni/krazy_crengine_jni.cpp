@@ -710,13 +710,21 @@ JNIEXPORT void JNICALL
 Java_krazy_books_crengine_CrengineNative_nativeSetBackgroundImage(
         JNIEnv* env, jobject, jlong handle, jstring path) {
     LVDocView* view = toView(handle);
-    if (!view || !path) return;
-    lString32 filePath = jstringToUnicode(env, path);
-    if (filePath.empty()) return;
-    LVImageSourceRef img = LVCreateFileCopyImageSource(filePath);
-    if (!img.isNull()) {
-        view->setBackgroundImage(img, true);
+    if (!view) return;
+    if (!path) {
+        view->setBackgroundImage(LVImageSourceRef(), true);
+        return;
     }
+    lString32 filePath = jstringToUnicode(env, path);
+    if (filePath.empty()) {
+        view->setBackgroundImage(LVImageSourceRef(), true);
+        return;
+    }
+    LVImageSourceRef img = LVCreateFileCopyImageSource(filePath);
+    if (img.isNull()) {
+        jniLog(ANDROID_LOG_WARN, "WARN", "nativeSetBackgroundImage could not load path");
+    }
+    view->setBackgroundImage(img, true);
 }
 
 }  // extern "C"

@@ -13,11 +13,6 @@ android {
     ndk {
       abiFilters += listOf("arm64-v8a")
     }
-    externalNativeBuild {
-      cmake {
-        arguments += listOf("-DKRAZY_NDK_ROOT=/opt/ndk/android-ndk-r29")
-      }
-    }
   }
 
   buildTypes {

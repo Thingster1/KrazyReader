@@ -567,16 +567,27 @@ fun ReflowableViewerSurface(
     var contentReadyVersion by remember(host) { mutableStateOf(-1) }
 
     val surfaceColor = MaterialTheme.colorScheme.surface
-    val primaryBg = when (readerTheme.appearanceMode) {
-        ToolbarAppearanceMode.CUSTOM_PALETTE,
-        ToolbarAppearanceMode.SYNC_VIEWER_BG -> surfaceColor.toArgb().toLong() and 0xFFFFFFFFL
-        else -> pageBackground.primaryBgColorHex()
+    val hasImageBackground =
+        (pageBackground.backgroundType == RflBackgroundType.IMAGE &&
+            pageBackground.backgroundImageUri.isNotBlank()) ||
+            (pageBackground.wallpaperMode != RflWallpaperMode.NONE &&
+                (pageBackground.wallpaperPresetId.isNotBlank() || pageBackground.wallpaperCustomUri.isNotBlank()))
+    val primaryBg = if (hasImageBackground) {
+        pageBackground.primaryBgColorHex()
+    } else {
+        when (readerTheme.appearanceMode) {
+            ToolbarAppearanceMode.CUSTOM_PALETTE,
+            ToolbarAppearanceMode.SYNC_VIEWER_BG -> surfaceColor.toArgb().toLong() and 0xFFFFFFFFL
+            else -> pageBackground.primaryBgColorHex()
+        }
     }
     var wallpaperBmp by remember { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(pageBackground) {
         wallpaperBmp = withContext(Dispatchers.IO) {
             when {
+                pageBackground.wallpaperMode == RflWallpaperMode.DIRECT &&
+                    pageBackground.wallpaperCustomUri.isNotBlank() -> null
                 pageBackground.wallpaperMode != RflWallpaperMode.NONE -> {
                     ContrastAndTexture.resolveWallpaperBitmap(
                         context = context,

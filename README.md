@@ -131,7 +131,7 @@ cd KrazyReader
 ./gradlew assembleDebug   # app module
 # Native crengine libs are under crengine/build/ (arm64-v8a)
 ```
-- **Dependencies** (see `build.gradle.kts`, `libs.versions.toml`): Compose BOM, Room+KSP, DataStore, Kotlin Serialization, Coil 2, Media3 ExoPlayer, OkHttp, Biometric, WebKit, Flexmark, Jsoup, AndroidSVG, MuPDF‑Fitz, DjVuLibre, 7‑Zip‑JBinding, BouncyCastle (Argon2), XZ, `libmobi-android.aar`
+- **Dependencies** (see `build.gradle.kts`, `libs.versions.toml`): Compose BOM, Room+KSP, DataStore, Kotlin Serialization, Coil 2, Media3 ExoPlayer, OkHttp, Biometric, WebKit, Flexmark, Jsoup, AndroidSVG, MuPDF‑Fitz, DjVuLibre, 7‑Zip‑JBinding, BouncyCastle (Argon2), and XZ. MOBI metadata uses the in-app Kotlin header reader; supported MOBI books are opened by CREngine.
 - **NDK**: `arm64-v8a` for `:crengine` CMake module
 
 ---
