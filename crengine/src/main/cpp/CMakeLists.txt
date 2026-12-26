@@ -131,6 +131,24 @@ function(krazy_add_autotools_external name source_dir lib_name)
             file(TOUCH "${source_dir}/${generated_file}")
         endif()
     endforeach()
+    set(build_command
+        ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+        ${KRAZY_MAKE_PROGRAM} -j2
+    )
+    set(install_command
+        ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+        ${KRAZY_MAKE_PROGRAM} install
+    )
+    if(name STREQUAL "fribidi")
+        set(build_command
+            ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+            ${KRAZY_MAKE_PROGRAM} -C lib -j2
+        )
+        set(install_command
+            ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH}
+            ${KRAZY_MAKE_PROGRAM} -C lib install
+        )
+    endif()
     ExternalProject_Add(${name}
         SOURCE_DIR "${source_dir}"
         BINARY_DIR "${binary_dir}"
@@ -148,8 +166,8 @@ function(krazy_add_autotools_external name source_dir lib_name)
                 --enable-static
                 --disable-shared
                 --disable-dependency-tracking
-        BUILD_COMMAND ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH} ${KRAZY_MAKE_PROGRAM} -j2
-        INSTALL_COMMAND ${CMAKE_COMMAND} -E env PATH=${make_path}:$ENV{PATH} ${KRAZY_MAKE_PROGRAM} install
+        BUILD_COMMAND ${build_command}
+        INSTALL_COMMAND ${install_command}
         BUILD_BYPRODUCTS "${prefix}/lib/${lib_name}"
         UPDATE_COMMAND ""
     )
